@@ -1320,7 +1320,13 @@ void RenderProperties(EditorContext* editor) {
                 InitializePreview(editor, width, height);
             }
         }
-        ImGui::TextDisabled("HDR tone maps only when presenting the final frame.");
+        static const char* kToneMapping[] = { "None", "Reinhard", "ACES" };
+        int final_tone_mapping = editor->project->final_tone_mapping;
+        if (ImGui::Combo("Final Tone Mapping", &final_tone_mapping, kToneMapping, 3)) {
+            editor->project->final_tone_mapping = final_tone_mapping;
+            editor->project->modified = true;
+        }
+        ImGui::TextDisabled("Precision and final tone mapping are independent.");
         bool runtime_fullscreen = editor->project->runtime_fullscreen;
         if (ImGui::Checkbox("Fullscreen", &runtime_fullscreen)) {
             editor->project->runtime_fullscreen = runtime_fullscreen;

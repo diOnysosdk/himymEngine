@@ -53,11 +53,18 @@ if ($saved_json -notmatch '"rendering_precision"\s*:\s*0') {
 if ($exported_text -notmatch '(?m)^rendering_precision=0\r?$') {
     throw "LDR rendering precision was not exported"
 }
+if ($saved_json -notmatch '"final_tone_mapping"\s*:\s*0') {
+    throw "Legacy project did not default final tone mapping to None"
+}
+if ($exported_text -notmatch '(?m)^final_tone_mapping=0\r?$') {
+    throw "Default final tone mapping was not exported"
+}
 
 $hdr_input = Join-Path $test_root "hdr_input.json"
 $hdr_saved = Join-Path $test_root "hdr_saved.json"
 $hdr_cues = Join-Path $test_root "hdr_cues.txt"
 $hdr_json = $saved_json -replace '"rendering_precision"\s*:\s*0', '"rendering_precision": 1'
+$hdr_json = $hdr_json -replace '"final_tone_mapping"\s*:\s*0', '"final_tone_mapping": 2'
 Set-Content -LiteralPath $hdr_input -Value $hdr_json -Encoding Ascii
 Invoke-Native $editor_cli @($hdr_input, $hdr_saved, $hdr_cues)
 if ((Get-Content -LiteralPath $hdr_saved -Raw) -notmatch '"rendering_precision"\s*:\s*1') {
@@ -66,8 +73,18 @@ if ((Get-Content -LiteralPath $hdr_saved -Raw) -notmatch '"rendering_precision"\
 if ((Get-Content -LiteralPath $hdr_cues -Raw) -notmatch '(?m)^rendering_precision=1\r?$') {
     throw "HDR rendering precision did not survive cues.txt export/import"
 }
+if ((Get-Content -LiteralPath $hdr_saved -Raw) -notmatch '"final_tone_mapping"\s*:\s*2') {
+    throw "ACES final tone mapping did not survive project save/load"
+}
+if ((Get-Content -LiteralPath $hdr_cues -Raw) -notmatch '(?m)^final_tone_mapping=2\r?$') {
+    throw "ACES final tone mapping did not survive cues.txt export/import"
+}
+$hdr_packed_cues = Join-Path $test_root "hdr_packed_cues.txt"
+$hdr_packed_text = $exported_text -replace '(?m)^rendering_precision=0\r?$', 'rendering_precision=1'
+$hdr_packed_text = $hdr_packed_text -replace '(?m)^final_tone_mapping=0\r?$', 'final_tone_mapping=2'
+Set-Content -LiteralPath $hdr_packed_cues -Value $hdr_packed_text -Encoding Ascii
 Invoke-Native $pack_cli @(
-    $exported_cues,
+    $hdr_packed_cues,
     (Join-Path $cmake_root "packed_assets.h"),
     (Join-Path $test_root "pack_cache.txt"),
     $test_root

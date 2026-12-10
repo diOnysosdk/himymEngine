@@ -63,10 +63,14 @@ The HiMYM editor is the native `editor_app.exe` authoring application. It manage
 - Export to the project-local runtime format (`cues.txt`)
 - Select project rendering precision in Properties: LDR uses `GL_RGBA8` and is
   the backward-compatible default; HDR uses `GL_RGBA16F` for scene, layer,
-  shader-pipeline, Asset FX, post-processing, and history targets. HDR is tone
-  mapped only into the final editor/runtime presentation target. Changing the
-  selector reallocates the editor preview targets immediately. Ordinary image,
-  sprite, font, pixel, and material textures keep their existing formats.
+  shader-pipeline, Asset FX, post-processing, and history targets. Precision is
+  independent of final tone mapping, which offers None (default), Reinhard,
+  and ACES. None copies 0-1 colors unchanged; an optional transform runs once
+  at final presentation and is skipped when an active scene/global HDR or ACES
+  post effect already tone-mapped the frame. `GL_FRAMEBUFFER_SRGB` stays off to
+  avoid implicit/double gamma conversion. Changing precision reallocates the
+  editor preview targets immediately. Ordinary image, sprite, font, pixel, and
+  material textures keep their existing formats.
 - Build integration (CMake, run intro)
 
 **Philosophy**: All complexity lives in the editor, runtime stays simple.

@@ -1886,6 +1886,7 @@ struct RuntimePlaybackSettings {
     bool music_persist_across_scenes;
     bool runtime_fullscreen;
     int rendering_precision;
+    int final_tone_mapping;
     int runtime_window_divisor;
     char runtime_title[128];
     rev::runtime::EnvironmentSettings environment;
@@ -1900,6 +1901,7 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
     settings->music_persist_across_scenes = false;
     settings->runtime_fullscreen = true;
     settings->rendering_precision = 0;
+    settings->final_tone_mapping = 0;
     settings->runtime_window_divisor = 1;
     strncpy_s(settings->runtime_title, sizeof(settings->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&settings->environment);
@@ -1945,6 +1947,9 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
             found = true;
         } else if (sscanf_s(s, "rendering_precision=%d", &settings->rendering_precision) == 1) {
             settings->rendering_precision = settings->rendering_precision == 1 ? 1 : 0;
+            found = true;
+        } else if (sscanf_s(s, "final_tone_mapping=%d", &settings->final_tone_mapping) == 1) {
+            if (settings->final_tone_mapping < 0 || settings->final_tone_mapping > 2) settings->final_tone_mapping = 0;
             found = true;
         } else if (sscanf_s(s, "runtime_window_divisor=%d", &settings->runtime_window_divisor) == 1) {
             if (settings->runtime_window_divisor != 1 && settings->runtime_window_divisor != 2 &&
@@ -2640,11 +2645,17 @@ const char* presentation_fragment_shader = R"(
 in vec2 uv;
 out vec4 fragColor;
 uniform sampler2D u_scene;
-uniform int u_hdr;
+uniform int u_tone_mapping;
+vec3 Aces(vec3 color) {
+    return clamp((color * (2.51 * color + 0.03)) /
+                 (color * (2.43 * color + 0.59) + 0.14), 0.0, 1.0);
+}
 void main() {
-    vec3 color = max(texture(u_scene, uv).rgb, vec3(0.0));
-    if (u_hdr != 0) color = color / (color + vec3(1.0));
-    fragColor = vec4(color, 1.0);
+    vec4 scene = texture(u_scene, uv);
+    vec3 color = max(scene.rgb, vec3(0.0));
+    if (u_tone_mapping == 1) color = color / (color + vec3(1.0));
+    else if (u_tone_mapping == 2) color = Aces(color);
+    fragColor = vec4(color, scene.a);
 }
 )";
 // Mesh (3D Phong) shaders
@@ -4000,10 +4011,10 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     
     // Compile sprite shader
     rev::shader::Program* sprite_shader = rev::shader::CompileFromSource(sprite_vertex_shader, sprite_fragment_shader);
-    rev::shader::Program* presentation_shader = hdr_rendering
+    rev::shader::Program* presentation_shader = playback_settings.final_tone_mapping != 0
         ? rev::shader::CompileFromSource(vertex_shader, presentation_fragment_shader) : nullptr;
-    if (hdr_rendering && !presentation_shader) {
-        printf("ERROR: HDR presentation shader failed to compile\n");
+    if (playback_settings.final_tone_mapping != 0 && !presentation_shader) {
+        printf("ERROR: Final presentation shader failed to compile\n");
         rev::platform::DestroyIntroWindow(window);
         return -1;
     }
@@ -5279,6 +5290,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     bool previous_up = false, previous_down = false, previous_enter = false, previous_mouse = false;
 
     while (rev::platform::PollEvents(window) && !window->should_close) {
+        glDisable(0x8DB9); // GL_FRAMEBUFFER_SRGB; authored colors remain display-space.
+        bool authored_tone_mapping_applied = false;
         double current_time = rev::platform::GetTime();
         float time = static_cast<float>(current_time - start_time);
         float dt = static_cast<float>(current_time - prev_time);
@@ -7879,8 +7892,14 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                 source_texture = destination_fbo == post_fbo ? post_texture : scene_texture;
                 destination_fbo = previous_source_fbo;
             };
-            for (const ActivePostEffect& effect : layer_effects) apply_effect(effect);
-            for (const ActivePostEffect& effect : overall_effects) apply_effect(effect);
+            for (const ActivePostEffect& effect : layer_effects) {
+                if (effect.type == 0 || effect.type == 1) authored_tone_mapping_applied = true;
+                apply_effect(effect);
+            }
+            for (const ActivePostEffect& effect : overall_effects) {
+                if (effect.type == 0 || effect.type == 1) authored_tone_mapping_applied = true;
+                apply_effect(effect);
+            }
 
             if (!layer_effects.empty() || !overall_effects.empty()) {
 #if 0
@@ -8024,7 +8043,9 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     output_h = (int)((float)output_w / target_aspect + 0.5f);
                     output_y = (wh_output - output_h) / 2;
                 }
-                if (hdr_rendering && presentation_shader) {
+                const int final_tone_mapping = authored_tone_mapping_applied
+                    ? 0 : playback_settings.final_tone_mapping;
+                if (final_tone_mapping != 0 && presentation_shader) {
                     glBindFramebuffer_rt(0x8D40, 0);
                     glViewport(output_x, output_y, output_w, output_h);
                     glDisable(GL_DEPTH_TEST);
@@ -8032,7 +8053,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     glBindVertexArray(vao);
                     rev::shader::Use(presentation_shader);
                     rev::shader::SetInt(presentation_shader, rev::shader::GetUniformLocation(presentation_shader, "u_scene"), 0);
-                    rev::shader::SetInt(presentation_shader, rev::shader::GetUniformLocation(presentation_shader, "u_hdr"), 1);
+                    rev::shader::SetInt(presentation_shader, rev::shader::GetUniformLocation(presentation_shader, "u_tone_mapping"),
+                                        final_tone_mapping);
                     glActiveTexture(GL_TEXTURE0);
                     glBindTexture(GL_TEXTURE_2D, source_texture);
                     glDrawArrays(GL_TRIANGLES, 0, 3);

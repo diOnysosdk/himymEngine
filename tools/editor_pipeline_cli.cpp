@@ -172,6 +172,7 @@ int main(int argc, char** argv) {
 
     bool ok = rev::editor::LoadProject(editor, argv[1]);
     int expected_rendering_precision = ok ? project->rendering_precision : 0;
+    int expected_final_tone_mapping = ok ? project->final_tone_mapping : 0;
     if (ok && project->scene_count > 0) {
         NormalizeAssetPaths(project);
         AddMissingCueFamilies(project);
@@ -182,6 +183,7 @@ int main(int argc, char** argv) {
     if (ok) ok = rev::editor::ExportProject(editor, argv[3]);
     if (ok) ok = rev::editor::ImportFromCues(editor, argv[3]);
     if (ok) ok = project->rendering_precision == expected_rendering_precision &&
+        project->final_tone_mapping == expected_final_tone_mapping &&
         project->shader_pipeline_count == 1 &&
         std::strcmp(project->shader_pipelines[0].name, "Regression Pipeline") == 0 &&
         project->shader_pipelines[0].passes[rev::runtime::ShaderPassImage].channels[0].kind ==

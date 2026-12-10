@@ -1,6 +1,6 @@
 # HiMYM active state — SCP/1.2
 
-G:Optional project-level HDR rendering implemented across editor preview, standalone, and packed runtime.
-S:`rendering_precision` defaults to LDR/RGBA8 and selects HDR/RGBA16F render targets; scene/layer/post/history/shader-pipeline and Asset FX intermediate rendering preserve HDR; ordinary asset textures are unchanged; Reinhard tone mapping is final-presentation-only; project selector recreates preview resources; framebuffer failures include explicit diagnostics.
-V:PASS `cmake --build build --config Release --target editor_app minimal_intro minimal_intro_packed editor_pipeline_cli pack_cli`; PASS `.\tools\test_editor_pipeline.ps1`; PASS `.\tools\test_editor_pipeline.ps1 -KeepArtifacts`; PASS HDR `pack_cli` regeneration plus `cmake --build .\build\editor_pipeline_test\cmake --config Release --target minimal_intro_packed`. No interactive visual smoke test recorded.
-N:Optional manual visual comparison of LDR and HDR preview/runtime on the target GPU.
+G:HDR color-fidelity regression fixed across editor preview, standalone, and packed runtime.
+S:`rendering_precision` controls only RGBA8/RGBA16F storage. Independent `final_tone_mapping` offers None(default), Reinhard, and ACES; None is an identity copy for 0-1 RGB and preserves alpha. Final mapping is suppressed when an active scene/global HDR or ACES post effect already tone-mapped the frame. `GL_FRAMEBUFFER_SRGB` is explicitly disabled to retain the established display-space asset path and prevent implicit/double gamma conversion. Ordinary assets and shaders are unchanged.
+V:PASS `cmake --build build --config Release --target editor_app minimal_intro minimal_intro_packed editor_pipeline_cli pack_cli`; PASS `.\tools\test_editor_pipeline.ps1` with legacy None defaults, HDR+ACES JSON/`cues.txt` round trips, HDR+ACES packed manifest generation, and packed runtime build; PASS `git diff --check`. No interactive GPU visual comparison recorded.
+N:Optional manual LDR versus HDR+None pixel/color comparison on the target GPU.

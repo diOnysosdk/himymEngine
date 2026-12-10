@@ -1378,6 +1378,7 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->project->music_persist_across_scenes = false;
     editor->project->runtime_fullscreen = true;
     editor->project->rendering_precision = 0;
+    editor->project->final_tone_mapping = 0;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
@@ -1892,6 +1893,11 @@ bool LoadProject(EditorContext* editor, const char* path) {
         }
         if (sscanf_s(start, "\"rendering_precision\": %d", &editor->project->rendering_precision) == 1) {
             editor->project->rendering_precision = editor->project->rendering_precision == 1 ? 1 : 0;
+            continue;
+        }
+        if (sscanf_s(start, "\"final_tone_mapping\": %d", &editor->project->final_tone_mapping) == 1) {
+            if (editor->project->final_tone_mapping < 0 || editor->project->final_tone_mapping > 2)
+                editor->project->final_tone_mapping = 0;
             continue;
         }
         if (strstr(start, "\"runtime_title\":")) {
@@ -3600,6 +3606,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
     JsonEscapeString(editor->project->runtime_title, escaped_runtime_title, sizeof(escaped_runtime_title));
     fprintf(f, "  \"runtime_fullscreen\": %d,\n", editor->project->runtime_fullscreen ? 1 : 0);
     fprintf(f, "  \"rendering_precision\": %d,\n", editor->project->rendering_precision);
+    fprintf(f, "  \"final_tone_mapping\": %d,\n", editor->project->final_tone_mapping);
     fprintf(f, "  \"runtime_window_divisor\": %d,\n", editor->project->runtime_window_divisor);
     fprintf(f, "  \"runtime_title\": \"%s\",\n", escaped_runtime_title);
     char escaped_environment_key[256] = {}, escaped_environment_path[1024] = {};
@@ -4383,6 +4390,7 @@ bool NewProject(EditorContext* editor) {
     editor->project->music_persist_across_scenes = false;
     editor->project->runtime_fullscreen = true;
     editor->project->rendering_precision = 0;
+    editor->project->final_tone_mapping = 0;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
@@ -5108,6 +5116,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
     int music_persist_setting = 0;
     int runtime_fullscreen_setting = 1;
     int rendering_precision_setting = 0;
+    int final_tone_mapping_setting = 0;
     int runtime_window_divisor_setting = 1;
     char runtime_title_setting[128] = "HiMYM - Minimal Intro Test";
     rev::runtime::EnvironmentSettings environment_settings = {};
@@ -5153,6 +5162,8 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                 // parsed below
             } else if (sscanf_s(start, "rendering_precision=%d", &rendering_precision_setting) == 1) {
                 rendering_precision_setting = rendering_precision_setting == 1 ? 1 : 0;
+            } else if (sscanf_s(start, "final_tone_mapping=%d", &final_tone_mapping_setting) == 1) {
+                if (final_tone_mapping_setting < 0 || final_tone_mapping_setting > 2) final_tone_mapping_setting = 0;
             } else if (sscanf_s(start, "runtime_window_divisor=%d", &runtime_window_divisor_setting) == 1) {
                 // parsed below
             } else if (strncmp(start, "runtime_title=", 14) == 0) {
@@ -5827,6 +5838,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
         editor->project->music_persist_across_scenes = (music_persist_setting != 0);
         editor->project->runtime_fullscreen = (runtime_fullscreen_setting != 0);
         editor->project->rendering_precision = rendering_precision_setting;
+        editor->project->final_tone_mapping = final_tone_mapping_setting;
         editor->project->runtime_window_divisor = runtime_window_divisor_setting;
         if (editor->project->runtime_window_divisor != 1 && editor->project->runtime_window_divisor != 2 &&
             editor->project->runtime_window_divisor != 4 && editor->project->runtime_window_divisor != 8) {
@@ -6674,6 +6686,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
     fprintf(f, "music_persist=%d\n", editor->project->music_persist_across_scenes ? 1 : 0);
     fprintf(f, "runtime_fullscreen=%d\n", editor->project->runtime_fullscreen ? 1 : 0);
     fprintf(f, "rendering_precision=%d\n", editor->project->rendering_precision);
+    fprintf(f, "final_tone_mapping=%d\n", editor->project->final_tone_mapping);
     fprintf(f, "runtime_window_divisor=%d\n", editor->project->runtime_window_divisor);
     fprintf(f, "runtime_title=%s\n", editor->project->runtime_title);
     fprintf(f, "environment_enabled=%d\n", editor->project->environment.enabled);
@@ -7936,11 +7949,17 @@ static const char* preview_presentation_fragment_shader = R"(
 in vec2 uv;
 out vec4 fragColor;
 uniform sampler2D u_scene;
-uniform int u_hdr;
+uniform int u_tone_mapping;
+vec3 Aces(vec3 color) {
+    return clamp((color * (2.51 * color + 0.03)) /
+                 (color * (2.43 * color + 0.59) + 0.14), 0.0, 1.0);
+}
 void main() {
-    vec3 color = max(texture(u_scene, uv).rgb, vec3(0.0));
-    if (u_hdr != 0) color = color / (color + vec3(1.0));
-    fragColor = vec4(color, 1.0);
+    vec4 scene = texture(u_scene, uv);
+    vec3 color = max(scene.rgb, vec3(0.0));
+    if (u_tone_mapping == 1) color = color / (color + vec3(1.0));
+    else if (u_tone_mapping == 2) color = Aces(color);
+    fragColor = vec4(color, scene.a);
 }
 )";
 
@@ -9396,6 +9415,11 @@ void ResizePreview(EditorContext* editor, int width, int height) {
 void RenderPreviewFrame(EditorContext* editor) {
     if (!editor || !editor->preview_initialized || !editor->project ||
         editor->project->scene_count <= 0) return;
+
+    // HiMYM stores authored/display-space colors directly. Keep automatic
+    // framebuffer conversion disabled so RGBA8 and RGBA16F follow one path.
+    glDisable(0x8DB9); // GL_FRAMEBUFFER_SRGB
+    bool authored_tone_mapping_applied = false;
 
     editor->post_frame_rendered = false;
 
@@ -12353,6 +12377,8 @@ void RenderPreviewFrame(EditorContext* editor) {
             auto glBindVertexArray_scene =
                 (PFNGLBINDVERTEXARRAYPROC)wglGetProcAddress("glBindVertexArray");
             for (const ActivePostEffect& effect : active_effects) {
+                if (effect.type == PostEffectHDR || effect.type == PostEffectACES)
+                    authored_tone_mapping_applied = true;
                 glBindFramebuffer(0x8D40, destination_fbo);
                 glViewport(0, 0, editor->preview_width, editor->preview_height);
                 glDisable(GL_DEPTH_TEST);
@@ -12438,8 +12464,8 @@ void RenderPreviewFrame(EditorContext* editor) {
         rev::shader::Program* presentation = (rev::shader::Program*)editor->presentation_shader;
         rev::shader::Use(presentation);
         rev::shader::SetInt(presentation, rev::shader::GetUniformLocation(presentation, "u_scene"), 0);
-        rev::shader::SetInt(presentation, rev::shader::GetUniformLocation(presentation, "u_hdr"),
-                            editor->project->rendering_precision == 1 ? 1 : 0);
+        rev::shader::SetInt(presentation, rev::shader::GetUniformLocation(presentation, "u_tone_mapping"),
+                            authored_tone_mapping_applied ? 0 : editor->project->final_tone_mapping);
         if (activate_texture) activate_texture(0x84C0); // GL_TEXTURE0
         glBindTexture(GL_TEXTURE_2D, editor->post_frame_rendered ? editor->post_texture : editor->preview_texture);
         glDrawArrays(GL_TRIANGLES, 0, 3);

@@ -203,6 +203,7 @@ struct ProjectData {
     bool  music_persist_across_scenes; // true = keep current track across scene cuts unless a different cue track becomes active
     bool  runtime_fullscreen;   // true = launch compiled intro fullscreen
     int   rendering_precision;  // 0 = LDR RGBA8, 1 = HDR RGBA16F
+    int   final_tone_mapping;   // 0 = none, 1 = Reinhard, 2 = ACES
     int   runtime_window_divisor; // windowed output: 1, 2, 4, or 8 relative to 1920x1080
     char  runtime_title[128];   // title shown by the compiled runtime window
     rev::runtime::EnvironmentSettings environment;
@@ -273,7 +274,7 @@ struct EditorContext {
     void* shader_text_shader;        // texture-free 5x7 text rendering
     void* mesh_shader;               // rev::shader::Program* for 3D mesh rendering
     void* post_shader;               // rev::shader::Program* for post-production effects
-    void* presentation_shader;       // final HDR tone-map/LDR copy
+    void* presentation_shader;       // final identity/Reinhard/ACES presentation
     int preview_current_shader_id;   // Currently compiled shader preset ID (-1 = none)
     rev::runtime::TextGlyphAtlas preview_text_atlas;
     char preview_text_atlas_font[64];
