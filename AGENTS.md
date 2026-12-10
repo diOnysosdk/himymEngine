@@ -155,16 +155,24 @@ Use `$himym-codebase-map`, `$himym-runtime`, `$himym-editor`, `$himym-shader-gra
 
 Custom agents in `.codex/agents/` support explicitly requested subagent work. Parallelize bounded read-only exploration/review/validation when requested; serialize overlapping editor/runtime contract edits.
 
-## Semantic context protocol (SCP/1.0)
+## Semantic context protocol (SCP/1.2 — Semantic Delta & Self-Maintenance)
 
 Use `.ai/context.md` as the compact architecture index and `.ai/state.md` as
 the active-task checkpoint. Source code and CMake remain authoritative.
 
+- Optimize semantic density, not accumulated knowledge. Compress existing
+  entries before expanding persistent context, merge redundant architecture
+  entries, and prefer replacing obsolete knowledge over appending new text.
 - Read only the relevant `M:` entries, then verify affected `F:` and `SYM:`
-  against the current worktree before acting.
+  against the current worktree before acting. Retrieve only task-relevant
+  context when practical.
 - Use `G C M F SYM D I S A Δ E V U N REF` records for compact persistent
   context. Keep exact identifiers, paths, constraints, errors, and commands
   uncompressed whenever shortening them could reduce accuracy.
+- Reference authoritative source files and symbols instead of restating
+  implementation details. Separate verified architecture from pending
+  decisions; temporary implementation plans belong in `.ai/state.md`, not
+  `.ai/context.md`.
 - Update `.ai/context.md` only for architecture or durable-contract changes.
   If Git changes touch an indexed file, invalidate and refresh only the affected
   entries.
@@ -172,3 +180,48 @@ the active-task checkpoint. Source code and CMake remain authoritative.
   goal, active state, unresolved issues/questions, verification, and next action.
 - Prefer references and deltas over copied source, repeated exploration, or
   narrative logs. Do not treat cached context as verification.
+- Review context density whenever `.ai/context.md` exceeds 16 KiB. Compression
+  must never sacrifice correctness, authoritative identifiers, or critical
+  constraints.
+
+### Semantic Delta
+
+After each completed task, classify verified discoveries:
+
+- `NEW`: previously unknown durable architecture.
+- `CHANGED`: existing architecture modified.
+- `INVALID`: outdated or incorrect context.
+- `TEMP`: task-specific information.
+- `NONE`: no persistent knowledge change.
+
+Apply only necessary semantic deltas.
+
+### Memory Routing
+
+- `NEW`, `CHANGED`, `INVALID` -> `.ai/context.md`.
+- `TEMP` -> `.ai/state.md`.
+- `NONE` -> no memory write.
+
+### Self-Maintenance
+
+- Maintain persistent context automatically without user intervention.
+- Replace outdated entries rather than appending corrections; merge redundant
+  knowledge and remove completed temporary tasks.
+- Preserve exact source references and critical invariants.
+- Never store unverified assumptions as facts.
+- Avoid full repository scans and unnecessary memory rewrites.
+- Keep context updates proportional to architectural changes.
+
+### Efficiency
+
+- Minimize input/output tokens, redundant file reads, and unnecessary tool calls.
+- Prefer existing verified knowledge and expand context only when required.
+- Correctness always overrides compression.
+
+### Verification
+
+Record actual verification outcomes, never assumed success.
+
+At task completion, report one concise status line:
+
+`SCP/1.2 | Δ:NEW/CHANGED/INVALID/TEMP/NONE | context:+/-bytes | V:verification`

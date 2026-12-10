@@ -1,9 +1,10 @@
-# HiMYM semantic context — SCP/1.0
+# HiMYM semantic context — SCP/1.2
 
 REF:index=Git `fdb1d63b9bc1a1b3ca9935e1da656ece4cd79d33`; indexed 2026-12-10; working tree was dirty, so entries describe inspected worktree files, not a clean HEAD snapshot.
 REF:authority=current source/CMake > `AGENTS.md` > Current docs in `PR/DOCUMENTATION_STATUS.md`; Mixed/Historical docs require code verification.
 C:Windows-only C++17; deterministic explicit flow; competition reliability/size; no speculative runtime layers; shared cue contracts live in `revision_libs/rev_runtime/include/rev_runtime.h`.
 C:Cache invalidation: before using an entry, check relevant `F:` changes with Git and verify named `SYM:` in source; refresh only affected entries.
+REF:maintenance=route verified `NEW|CHANGED|INVALID` deltas here; replace obsolete facts, merge overlap, avoid broad rescans/rewrites, and review density above 16 KiB without losing correctness, exact references, or critical constraints; route `TEMP` to `.ai/state.md` and `NONE` nowhere.
 
 M:platform_core
 F:`revision_libs/rev_platform/include/rev_platform.h`, `revision_libs/rev_platform/src/platform_win32.cpp`, `platform_gl_loader.cpp`, `platform_timing.cpp`
@@ -16,8 +17,8 @@ M:editor_authoring
 F:`examples/editor_app/main.cpp`, `revision_libs/rev_editor/include/rev_editor.h`, `revision_libs/rev_editor/src/editor_context.cpp`, `editor_panels.cpp`, `editor_modals.cpp`, `editor_internal.h`
 SYM:`EditorContext`, `ProjectData`, `SceneBlock`, `LoadProject`, `SaveProject`, `ImportFromCues`, `ExportProject`, `RenderPreviewFrame`, `PackProject`
 D:rev_platform,rev_runtime,rev_shader,rev_sequence,rev_curve,rev_pack,visual/audio libraries,ImGui
-I:ImGui authoring; JSON project persistence; `cues.txt` import/export; preview; pack/build/launch
-C:editor ownership/defaults/export/preview must match shared contracts and standalone runtime; preserve asset identity and deep-clone curves on same-type paste.
+I:ImGui authoring; project JSON and `cues.txt` round trips; preview; pack/build/launch
+C:editor ownership/defaults/export/preview must match runtime consumers; same-type paste preserves destination asset identity and deep-clones curves.
 
 M:playback_runtime
 F:`examples/minimal_intro/main.cpp`, `revision_libs/rev_runtime/include/rev_runtime.h`, `revision_libs/rev_runtime/src/rev_runtime.cpp`
@@ -40,11 +41,17 @@ D:OpenGL/GLSL 330,rev_platform GL loader
 I:compile/link programs, preset registry, multipass/channel binding, packed project-specific shader manifests
 C:packed shaders include referenced enabled presets plus preset 0 fallback; cue opacity is compositor-side fade*curve, not GLSL-side.
 
+M:universal_asset_fx
+F:`revision_libs/rev_runtime/include/rev_runtime.h`, `revision_libs/rev_runtime/src/rev_runtime.cpp`, `revision_libs/rev_editor/src/editor_context.cpp`, `revision_libs/rev_editor/src/editor_modals.cpp`, `examples/minimal_intro/main.cpp`, `revision_libs/rev_pack/src/rev_pack.cpp`
+SYM:`RevealEffectType`, `RevealEffect`, `AssetFxConfig`, `InitializeAssetFxConfig`, `DrawSharedAssetFxSection`, `ParseAssetFxJsonField`, `WriteAssetFxJsonFields`, `ParseAssetFxPipeFields`, `WriteAssetFxPipe`, `ApplyPreviewAssetFx`, `ParseAssetFxPipe`, `ApplySpriteAssetFx`, `CollectAssetEffectsAndShaderIds`
+D:shared cue structs,curves,editor JSON/cues.txt authoring,GLSL 330 sprite/glyph shaders,preview/runtime layer FBOs,packed mask assets
+I:one shared reveal/dissolve processor across visual cues and scene layers; direct texture/glyph shader path or pre-blend intermediate-target composite for rendered consumers.
+C:stable IDs 0-28; deterministic cue-local `curve_progress`; disabled legacy path; JSON plus append-only `|reveal:`/`|assetfx2:`; mask packing for image/animated-sprite/pixel ownership; editor/runtime parity; not a modifier stack or audio processor. REF:`PR/guides/REVEAL_DISSOLVE_GUIDE.md`.
+
 M:cue_system
 F:`revision_libs/rev_runtime/include/rev_runtime.h`, `revision_libs/rev_runtime/src/rev_runtime.cpp`, `revision_libs/rev_editor/include/rev_editor.h`, `revision_libs/rev_editor/src/editor_context.cpp`, `examples/minimal_intro/main.cpp`
-SYM:`ShaderCue`, `ImageCue`, `AnimatedSpriteCue`, `PixelCue`, `PixelEmitterCue`, `TextCue`, `ScrollTextCue`, `ShaderTextCue`, `MusicCue`, `MeshCue`, `LoadImageCue`, `LoadCurves`
+SYM:`ShaderCue`, `ImageCue`, `AnimatedSpriteCue`, `PixelCue`, `PixelEmitterCue`, `TextCue`, `ScrollTextCue`, `ShaderTextCue`, `MusicCue`, `MeshCue`, `LoadImageCue`, `LoadCurves`, `LoadProject`, `SaveProject`, `ImportFromCues`, `ExportProject`, `LoadAll*`
 D:curves,triggers,assets,editor serialization,preview/runtime consumers,packer
-I:shared structs/defaults; parser; editor ownership; JSON and row serialization; rendering
 C:new cue path=shared struct -> parser -> editor UI/ownership -> save/load/export/import -> preview -> runtime -> packer -> validation; every unassigned `curve_*=-1`; deterministic order.
 
 M:timeline_keyframes
@@ -74,13 +81,6 @@ SYM:`SceneBlock`, `AddScene`, `DeleteScene`, `MoveScene`, `SceneNavigation`, `Sc
 D:cue arrays,timeline,keyboard/mouse input,scene wipes
 I:authored ordered scenes, local menus, destination launch/return, wipe metadata
 C:menu holds/loops locally; destination returns to exact origin; sprite references scene-local; each sprite item owns selection-driven clock; mouse option defaults off, keyboard remains on.
-
-M:serialization
-F:`revision_libs/rev_editor/src/editor_context.cpp`, `revision_libs/rev_runtime/src/rev_runtime.cpp`, `examples/minimal_intro/main.cpp`, `revision_libs/rev_pack/src/rev_pack.cpp`
-SYM:`LoadProject`, `SaveProject`, `ImportFromCues`, `ExportProject`, `LoadAll*`, `PackAssets`
-D:project JSON,cues.txt,shared cue structs,asset paths
-I:authoring JSON <-> editor state; append-compatible exported text rows -> runtime/packer
-C:semantics/defaults must align across JSON, import/export, parser, preview, runtime and packing; source code defines exact row formats.
 
 M:build_validation
 F:`CMakeLists.txt`, `examples/minimal_intro/CMakeLists.txt`, `examples/editor_app/CMakeLists.txt`, `tools/test_editor_pipeline.ps1`, `tools/test_packed_pipeline.ps1`, `tools/build_crinkler_competition.ps1`, `tests/`
