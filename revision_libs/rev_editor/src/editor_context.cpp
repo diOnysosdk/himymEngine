@@ -1222,6 +1222,8 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->layer_fbo = 0;
     editor->layer_texture = 0;
     editor->layer_depth = 0;
+    editor->presentation_fbo = 0;
+    editor->presentation_texture = 0;
     editor->post_frame_rendered = false;
     editor->preview_vao = 0;
     editor->preview_width = 1920;
@@ -1231,6 +1233,7 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->shader_palette_picker_apply_pending = false;
     editor->preview_shader = nullptr;
     editor->sprite_shader = nullptr;
+    editor->presentation_shader = nullptr;
     editor->preview_current_shader_id = -1;
     memset(&editor->preview_text_atlas, 0, sizeof(editor->preview_text_atlas));
     editor->preview_text_atlas_font[0] = '\0';
@@ -1374,6 +1377,7 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->project->loop_music = false;
     editor->project->music_persist_across_scenes = false;
     editor->project->runtime_fullscreen = true;
+    editor->project->rendering_precision = 0;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
@@ -1884,6 +1888,10 @@ bool LoadProject(EditorContext* editor, const char* path) {
         }
         if (sscanf_s(start, "\"runtime_fullscreen\": %d", &bool_value) == 1) {
             editor->project->runtime_fullscreen = (bool_value != 0);
+            continue;
+        }
+        if (sscanf_s(start, "\"rendering_precision\": %d", &editor->project->rendering_precision) == 1) {
+            editor->project->rendering_precision = editor->project->rendering_precision == 1 ? 1 : 0;
             continue;
         }
         if (strstr(start, "\"runtime_title\":")) {
@@ -3591,6 +3599,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
     char escaped_runtime_title[256] = {};
     JsonEscapeString(editor->project->runtime_title, escaped_runtime_title, sizeof(escaped_runtime_title));
     fprintf(f, "  \"runtime_fullscreen\": %d,\n", editor->project->runtime_fullscreen ? 1 : 0);
+    fprintf(f, "  \"rendering_precision\": %d,\n", editor->project->rendering_precision);
     fprintf(f, "  \"runtime_window_divisor\": %d,\n", editor->project->runtime_window_divisor);
     fprintf(f, "  \"runtime_title\": \"%s\",\n", escaped_runtime_title);
     char escaped_environment_key[256] = {}, escaped_environment_path[1024] = {};
@@ -4373,6 +4382,7 @@ bool NewProject(EditorContext* editor) {
     editor->project->loop_music = false;
     editor->project->music_persist_across_scenes = false;
     editor->project->runtime_fullscreen = true;
+    editor->project->rendering_precision = 0;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
@@ -5097,6 +5107,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
     int music_loop_setting = 0;
     int music_persist_setting = 0;
     int runtime_fullscreen_setting = 1;
+    int rendering_precision_setting = 0;
     int runtime_window_divisor_setting = 1;
     char runtime_title_setting[128] = "HiMYM - Minimal Intro Test";
     rev::runtime::EnvironmentSettings environment_settings = {};
@@ -5140,6 +5151,8 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                 // parsed below
             } else if (sscanf_s(start, "runtime_fullscreen=%d", &runtime_fullscreen_setting) == 1) {
                 // parsed below
+            } else if (sscanf_s(start, "rendering_precision=%d", &rendering_precision_setting) == 1) {
+                rendering_precision_setting = rendering_precision_setting == 1 ? 1 : 0;
             } else if (sscanf_s(start, "runtime_window_divisor=%d", &runtime_window_divisor_setting) == 1) {
                 // parsed below
             } else if (strncmp(start, "runtime_title=", 14) == 0) {
@@ -5813,6 +5826,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
         editor->project->loop_music = (music_loop_setting != 0);
         editor->project->music_persist_across_scenes = (music_persist_setting != 0);
         editor->project->runtime_fullscreen = (runtime_fullscreen_setting != 0);
+        editor->project->rendering_precision = rendering_precision_setting;
         editor->project->runtime_window_divisor = runtime_window_divisor_setting;
         if (editor->project->runtime_window_divisor != 1 && editor->project->runtime_window_divisor != 2 &&
             editor->project->runtime_window_divisor != 4 && editor->project->runtime_window_divisor != 8) {
@@ -6659,6 +6673,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
     fprintf(f, "music_loop=%d\n", editor->project->loop_music ? 1 : 0);
     fprintf(f, "music_persist=%d\n", editor->project->music_persist_across_scenes ? 1 : 0);
     fprintf(f, "runtime_fullscreen=%d\n", editor->project->runtime_fullscreen ? 1 : 0);
+    fprintf(f, "rendering_precision=%d\n", editor->project->rendering_precision);
     fprintf(f, "runtime_window_divisor=%d\n", editor->project->runtime_window_divisor);
     fprintf(f, "runtime_title=%s\n", editor->project->runtime_title);
     fprintf(f, "environment_enabled=%d\n", editor->project->environment.enabled);
@@ -7916,6 +7931,19 @@ void main() {
 }
 )";
 
+static const char* preview_presentation_fragment_shader = R"(
+#version 330 core
+in vec2 uv;
+out vec4 fragColor;
+uniform sampler2D u_scene;
+uniform int u_hdr;
+void main() {
+    vec3 color = max(texture(u_scene, uv).rgb, vec3(0.0));
+    if (u_hdr != 0) color = color / (color + vec3(1.0));
+    fragColor = vec4(color, 1.0);
+}
+)";
+
 static const char* post_fragment_shader = R"(
 #version 330 core
 in vec2 uv;
@@ -8652,7 +8680,8 @@ static bool EnsurePreviewPipeline(EditorContext* editor, int pipeline_index) {
         pipeline_index >= rev::runtime::kMaxShaderPipelines) return false;
     const rev::runtime::ShaderPipeline& pipeline = editor->project->shader_pipelines[pipeline_index];
     PreviewPipelineState& state = g_preview_pipeline_cache[pipeline_index];
-    const uint32_t fingerprint = HashPreviewPipeline(pipeline, editor->preview_width, editor->preview_height);
+    const uint32_t fingerprint = HashPreviewPipeline(pipeline, editor->preview_width, editor->preview_height) ^
+                                 (editor->project->rendering_precision ? 0x9E3779B9u : 0u);
     if (state.initialized && state.fingerprint == fingerprint) return state.valid;
     DestroyPreviewPipelineState(&state);
     state.initialized = true;
@@ -8689,15 +8718,21 @@ static bool EnsurePreviewPipeline(EditorContext* editor, int pipeline_index) {
         glGenTextures(2, target.textures);
         for (int buffer = 0; buffer < 2; ++buffer) {
             glBindTexture(GL_TEXTURE_2D, target.textures[buffer]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target.width, target.height,
-                         0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            const bool hdr = editor->project->rendering_precision == 1;
+            glTexImage2D(GL_TEXTURE_2D, 0, hdr ? 0x881A : 0x8058, target.width, target.height,
+                         0, GL_RGBA, hdr ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glBindFramebuffer(0x8D40, target.fbos[buffer]);
             glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, target.textures[buffer], 0);
-            if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) state.valid = false;
+            const unsigned int status = glCheckFramebufferStatus(0x8D40);
+            if (status != 0x8CD5) {
+                printf("ERROR: Preview pipeline framebuffer incomplete (pass=%d buffer=%d status=0x%04X precision=%s)\n",
+                       pass_index, buffer, status, hdr ? "HDR" : "LDR");
+                state.valid = false;
+            }
             glClearColor(0, 0, 0, 0);
             glClear(GL_COLOR_BUFFER_BIT);
         }
@@ -9050,15 +9085,9 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     
     editor->preview_width = width;
     editor->preview_height = height;
-#ifdef HIMYM_HIGH_DETAIL_RENDER
-    const int preview_color_internal_format = 0x881A; // GL_RGBA16F
-    const int preview_history_internal_format = 0x881B; // GL_RGB16F
-    const unsigned int preview_color_type = GL_FLOAT;
-#else
-    const int preview_color_internal_format = GL_RGBA;
-    const int preview_history_internal_format = GL_RGB;
-    const unsigned int preview_color_type = GL_UNSIGNED_BYTE;
-#endif
+    const bool hdr = editor->project && editor->project->rendering_precision == 1;
+    const int preview_color_internal_format = hdr ? 0x881A : 0x8058; // GL_RGBA16F / GL_RGBA8
+    const unsigned int preview_color_type = hdr ? GL_FLOAT : GL_UNSIGNED_BYTE;
     
     // Create framebuffer
     glGenFramebuffers(1, &editor->preview_fbo);
@@ -9079,7 +9108,9 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glFramebufferRenderbuffer(0x8D40, 0x8D00, 0x8D41, editor->preview_depth); // GL_DEPTH_ATTACHMENT
     
     // Check framebuffer completeness
-    if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) { // GL_FRAMEBUFFER_COMPLETE
+    unsigned int framebuffer_status = glCheckFramebufferStatus(0x8D40);
+    if (framebuffer_status != 0x8CD5) { // GL_FRAMEBUFFER_COMPLETE
+        printf("ERROR: Preview scene framebuffer incomplete (status=0x%04X precision=%s)\n", framebuffer_status, hdr ? "HDR" : "LDR");
         CleanupPreview(editor);
         return;
     }
@@ -9094,6 +9125,24 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->post_texture, 0);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) {
+        printf("ERROR: Preview post framebuffer incomplete (precision=%s)\n", hdr ? "HDR" : "LDR");
+        CleanupPreview(editor);
+        return;
+    }
+
+    // The preview panel always samples an LDR presentation target. HDR values
+    // remain in the scene/post/history chain until this final tone-map pass.
+    glGenFramebuffers(1, &editor->presentation_fbo);
+    glBindFramebuffer(0x8D40, editor->presentation_fbo);
+    glGenTextures(1, &editor->presentation_texture);
+    glBindTexture(GL_TEXTURE_2D, editor->presentation_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, 0x8058, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->presentation_texture, 0);
+    framebuffer_status = glCheckFramebufferStatus(0x8D40);
+    if (framebuffer_status != 0x8CD5) {
+        printf("ERROR: Preview presentation framebuffer incomplete (status=0x%04X)\n", framebuffer_status);
         CleanupPreview(editor);
         return;
     }
@@ -9102,11 +9151,12 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glBindFramebuffer(0x8D40, editor->post_history_fbo);
     glGenTextures(1, &editor->post_history_texture);
     glBindTexture(GL_TEXTURE_2D, editor->post_history_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, preview_history_internal_format, width, height, 0, GL_RGB, preview_color_type, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, preview_color_internal_format, width, height, 0, GL_RGBA, preview_color_type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->post_history_texture, 0);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) {
+        printf("ERROR: Preview history framebuffer incomplete (precision=%s)\n", hdr ? "HDR" : "LDR");
         CleanupPreview(editor);
         return;
     }
@@ -9124,6 +9174,7 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glRenderbufferStorage(0x8D41, 0x81A5, width, height);
     glFramebufferRenderbuffer(0x8D40, 0x8D00, 0x8D41, editor->layer_depth);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) {
+        printf("ERROR: Preview layer framebuffer incomplete (precision=%s)\n", hdr ? "HDR" : "LDR");
         CleanupPreview(editor);
         return;
     }
@@ -9157,6 +9208,9 @@ void InitializePreview(EditorContext* editor, int width, int height) {
         CleanupPreview(editor);
         return;
     }
+    editor->presentation_shader = rev::shader::CompileFromSource(
+        preview_vertex_shader, preview_presentation_fragment_shader);
+    if (!editor->presentation_shader) { CleanupPreview(editor); return; }
 
     editor->mesh_shader = rev::shader::CompileFromSource(mesh_vertex_shader, mesh_fragment_shader);
     // mesh_shader failure is non-fatal — mesh cues just won't render
@@ -9248,6 +9302,10 @@ void CleanupPreview(EditorContext* editor) {
         rev::shader::DestroyProgram((rev::shader::Program*)editor->post_shader);
         editor->post_shader = nullptr;
     }
+    if (editor->presentation_shader) {
+        rev::shader::DestroyProgram((rev::shader::Program*)editor->presentation_shader);
+        editor->presentation_shader = nullptr;
+    }
     editor->preview_current_shader_id = -1;
     
     if (editor->preview_texture) {
@@ -9266,6 +9324,10 @@ void CleanupPreview(EditorContext* editor) {
     if (editor->layer_texture) {
         glDeleteTextures(1, &editor->layer_texture);
         editor->layer_texture = 0;
+    }
+    if (editor->presentation_texture) {
+        glDeleteTextures(1, &editor->presentation_texture);
+        editor->presentation_texture = 0;
     }
     if (editor->layer_depth && glDeleteRenderbuffers) {
         glDeleteRenderbuffers(1, &editor->layer_depth);
@@ -9292,6 +9354,10 @@ void CleanupPreview(EditorContext* editor) {
     if (editor->layer_fbo && glDeleteFramebuffers) {
         glDeleteFramebuffers(1, &editor->layer_fbo);
         editor->layer_fbo = 0;
+    }
+    if (editor->presentation_fbo && glDeleteFramebuffers) {
+        glDeleteFramebuffers(1, &editor->presentation_fbo);
+        editor->presentation_fbo = 0;
     }
 
     if (editor->preview_vao) {
@@ -12359,6 +12425,26 @@ void RenderPreviewFrame(EditorContext* editor) {
 
     }
 
+    if (editor->presentation_shader && editor->presentation_fbo && editor->presentation_texture) {
+        typedef void (APIENTRY *PFNGLACTIVETEXTUREPROC)(unsigned int texture);
+        typedef void (APIENTRY *PFNGLBINDVERTEXARRAYPROC)(unsigned int array);
+        auto activate_texture = (PFNGLACTIVETEXTUREPROC)wglGetProcAddress("glActiveTexture");
+        auto bind_vertex_array = (PFNGLBINDVERTEXARRAYPROC)wglGetProcAddress("glBindVertexArray");
+        glBindFramebuffer(0x8D40, editor->presentation_fbo);
+        glViewport(0, 0, editor->preview_width, editor->preview_height);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        if (bind_vertex_array) bind_vertex_array(editor->preview_vao);
+        rev::shader::Program* presentation = (rev::shader::Program*)editor->presentation_shader;
+        rev::shader::Use(presentation);
+        rev::shader::SetInt(presentation, rev::shader::GetUniformLocation(presentation, "u_scene"), 0);
+        rev::shader::SetInt(presentation, rev::shader::GetUniformLocation(presentation, "u_hdr"),
+                            editor->project->rendering_precision == 1 ? 1 : 0);
+        if (activate_texture) activate_texture(0x84C0); // GL_TEXTURE0
+        glBindTexture(GL_TEXTURE_2D, editor->post_frame_rendered ? editor->post_texture : editor->preview_texture);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
     // Unbind framebuffer (restore default)
     glBindFramebuffer(0x8D40, 0);
 }
@@ -12522,9 +12608,7 @@ void RenderPreviewPanel(EditorContext* editor) {
     ImGui::Separator();
     
     // Display preview texture
-    unsigned int preview_display_texture = editor->post_frame_rendered
-        ? editor->post_texture
-        : editor->preview_texture;
+    unsigned int preview_display_texture = editor->presentation_texture;
     if (preview_display_texture) {
         ImVec2 avail = ImGui::GetContentRegionAvail();
         
@@ -12563,7 +12647,7 @@ void RenderPreviewPanel(EditorContext* editor) {
                 auto bind_framebuffer =
                     (PFNGLBINDFRAMEBUFFERPROC)wglGetProcAddress("glBindFramebuffer");
                 if (bind_framebuffer) {
-                    bind_framebuffer(0x8D40, editor->post_frame_rendered ? editor->post_fbo : editor->preview_fbo);
+                    bind_framebuffer(0x8D40, editor->presentation_fbo);
                     glReadPixels(pixel_x, pixel_y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
                     bind_framebuffer(0x8D40, 0);
                     ColorRGB* target = editor->shader_palette_picker_target == 1 ? &editor->editing_shader.palette_low :

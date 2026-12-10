@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
     editor->selected_curve_index = editor->editing_curve_index = -1;
 
     bool ok = rev::editor::LoadProject(editor, argv[1]);
+    int expected_rendering_precision = ok ? project->rendering_precision : 0;
     if (ok && project->scene_count > 0) {
         NormalizeAssetPaths(project);
         AddMissingCueFamilies(project);
@@ -180,7 +181,8 @@ int main(int argc, char** argv) {
     if (ok) ok = HasEveryCueFamily(project);
     if (ok) ok = rev::editor::ExportProject(editor, argv[3]);
     if (ok) ok = rev::editor::ImportFromCues(editor, argv[3]);
-    if (ok) ok = project->shader_pipeline_count == 1 &&
+    if (ok) ok = project->rendering_precision == expected_rendering_precision &&
+        project->shader_pipeline_count == 1 &&
         std::strcmp(project->shader_pipelines[0].name, "Regression Pipeline") == 0 &&
         project->shader_pipelines[0].passes[rev::runtime::ShaderPassImage].channels[0].kind ==
             rev::runtime::ShaderChannelBufferA && project->scene_count > 0 &&

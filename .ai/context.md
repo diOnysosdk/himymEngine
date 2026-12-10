@@ -32,7 +32,7 @@ F:`examples/minimal_intro/main.cpp`, `revision_libs/rev_editor/src/editor_contex
 SYM:`RenderPreviewFrame`, `rev::mesh::Mesh`, `UploadToGPU`, `Render`, `rev::gltf::ImportResult`, `EvaluateAnimation`, `rev::particles::Update`
 D:OpenGL,rev_runtime,rev_shader; cgltf for glTF import
 I:2D/3D cue rendering, mesh/material slots, glTF animation, pixel animation, particle simulation
-C:preview/runtime parity for VAO, depth writes, blend, opaque-before-transparent order; authored 2D canvas is 1920x1080 with min-axis scale.
+C:project `rendering_precision` persists in JSON and `cues.txt`; absent/invalid values select LDR `GL_RGBA8`, HDR selects `GL_RGBA16F` for scene/layer/post/history/shader-pipeline targets; ordinary asset textures retain existing formats; HDR tone mapping occurs only at final editor/runtime presentation; selector changes recreate preview targets; incomplete FBOs report target/status/precision. Preview/runtime parity also covers VAO, depth writes, blend, opaque-before-transparent order; authored 2D canvas is 1920x1080 with min-axis scale.
 
 M:shader_management
 F:`revision_libs/rev_shader/include/rev_shader.h`, `revision_libs/rev_shader/src/shader.cpp`, `revision_libs/rev_shader/include/rev_shader_presets.h`, `revision_libs/rev_editor/src/shader_presets.cpp`, `assets/shader/`

@@ -45,6 +45,27 @@ Invoke-Native $editor_cli @(
     $saved_project,
     $exported_cues
 )
+$saved_json = Get-Content -LiteralPath $saved_project -Raw
+$exported_text = Get-Content -LiteralPath $exported_cues -Raw
+if ($saved_json -notmatch '"rendering_precision"\s*:\s*0') {
+    throw "Legacy project did not save with backward-compatible LDR precision"
+}
+if ($exported_text -notmatch '(?m)^rendering_precision=0\r?$') {
+    throw "LDR rendering precision was not exported"
+}
+
+$hdr_input = Join-Path $test_root "hdr_input.json"
+$hdr_saved = Join-Path $test_root "hdr_saved.json"
+$hdr_cues = Join-Path $test_root "hdr_cues.txt"
+$hdr_json = $saved_json -replace '"rendering_precision"\s*:\s*0', '"rendering_precision": 1'
+Set-Content -LiteralPath $hdr_input -Value $hdr_json -Encoding Ascii
+Invoke-Native $editor_cli @($hdr_input, $hdr_saved, $hdr_cues)
+if ((Get-Content -LiteralPath $hdr_saved -Raw) -notmatch '"rendering_precision"\s*:\s*1') {
+    throw "HDR rendering precision did not survive project save/load"
+}
+if ((Get-Content -LiteralPath $hdr_cues -Raw) -notmatch '(?m)^rendering_precision=1\r?$') {
+    throw "HDR rendering precision did not survive cues.txt export/import"
+}
 Invoke-Native $pack_cli @(
     $exported_cues,
     (Join-Path $cmake_root "packed_assets.h"),

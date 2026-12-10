@@ -61,6 +61,12 @@ The HiMYM editor is the native `editor_app.exe` authoring application. It manage
 - Asset references (images, text, music, 3D meshes)
 - Shader curves (animated parameters)
 - Export to the project-local runtime format (`cues.txt`)
+- Select project rendering precision in Properties: LDR uses `GL_RGBA8` and is
+  the backward-compatible default; HDR uses `GL_RGBA16F` for scene, layer,
+  shader-pipeline, Asset FX, post-processing, and history targets. HDR is tone
+  mapped only into the final editor/runtime presentation target. Changing the
+  selector reallocates the editor preview targets immediately. Ordinary image,
+  sprite, font, pixel, and material textures keep their existing formats.
 - Build integration (CMake, run intro)
 
 **Philosophy**: All complexity lives in the editor, runtime stays simple.

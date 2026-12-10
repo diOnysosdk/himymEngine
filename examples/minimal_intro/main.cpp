@@ -1885,6 +1885,7 @@ struct RuntimePlaybackSettings {
     bool music_loop;
     bool music_persist_across_scenes;
     bool runtime_fullscreen;
+    int rendering_precision;
     int runtime_window_divisor;
     char runtime_title[128];
     rev::runtime::EnvironmentSettings environment;
@@ -1898,6 +1899,7 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
     settings->music_loop = false;
     settings->music_persist_across_scenes = false;
     settings->runtime_fullscreen = true;
+    settings->rendering_precision = 0;
     settings->runtime_window_divisor = 1;
     strncpy_s(settings->runtime_title, sizeof(settings->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
     rev::runtime::InitializeEnvironmentSettings(&settings->environment);
@@ -1940,6 +1942,9 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
             found = true;
         } else if (sscanf_s(s, "runtime_fullscreen=%d", &bool_value) == 1) {
             settings->runtime_fullscreen = (bool_value != 0);
+            found = true;
+        } else if (sscanf_s(s, "rendering_precision=%d", &settings->rendering_precision) == 1) {
+            settings->rendering_precision = settings->rendering_precision == 1 ? 1 : 0;
             found = true;
         } else if (sscanf_s(s, "runtime_window_divisor=%d", &settings->runtime_window_divisor) == 1) {
             if (settings->runtime_window_divisor != 1 && settings->runtime_window_divisor != 2 &&
@@ -2627,6 +2632,19 @@ void main() {
         : u_color_tint;
     vec3 rgb=mix(texColor.rgb*text_tint,u_reveal_edge_color.rgb,clamp(edge*u_reveal_edge_intensity,0.0,1.0));
     fragColor=vec4(rgb,texColor.a*u_opacity*max(visibility,edge*u_reveal_edge_color.a));
+}
+)";
+
+const char* presentation_fragment_shader = R"(
+#version 330 core
+in vec2 uv;
+out vec4 fragColor;
+uniform sampler2D u_scene;
+uniform int u_hdr;
+void main() {
+    vec3 color = max(texture(u_scene, uv).rgb, vec3(0.0));
+    if (u_hdr != 0) color = color / (color + vec3(1.0));
+    fragColor = vec4(color, 1.0);
 }
 )";
 // Mesh (3D Phong) shaders
@@ -3740,15 +3758,9 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     unsigned int layer_fbo = 0;
     unsigned int layer_texture = 0;
     unsigned int layer_depth = 0;
-#ifdef HIMYM_HIGH_DETAIL_RENDER
-    const int scene_color_internal_format = 0x881A; // GL_RGBA16F
-    const int history_color_internal_format = 0x881B; // GL_RGB16F
-    const unsigned int scene_color_type = GL_FLOAT;
-#else
-    const int scene_color_internal_format = GL_RGBA;
-    const int history_color_internal_format = GL_RGB;
-    const unsigned int scene_color_type = GL_UNSIGNED_BYTE;
-#endif
+    const bool hdr_rendering = playback_settings.rendering_precision == 1;
+    const int scene_color_internal_format = hdr_rendering ? 0x881A : 0x8058; // GL_RGBA16F / GL_RGBA8
+    const unsigned int scene_color_type = hdr_rendering ? GL_FLOAT : GL_UNSIGNED_BYTE;
     bool scene_fbo_ready = glGenFramebuffers_rt && glBindFramebuffer_rt && glFramebufferTexture2D_rt &&
                            glGenRenderbuffers_rt && glBindRenderbuffer_rt && glRenderbufferStorage_rt &&
                            glFramebufferRenderbuffer_rt && glCheckFramebufferStatus_rt;
@@ -3765,7 +3777,9 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindRenderbuffer_rt(0x8D41, scene_depth);
         glRenderbufferStorage_rt(0x8D41, 0x81A5, config.width, config.height);
         glFramebufferRenderbuffer_rt(0x8D40, 0x8D00, 0x8D41, scene_depth);
-        scene_fbo_ready = glCheckFramebufferStatus_rt(0x8D40) == 0x8CD5;
+        const unsigned int status = glCheckFramebufferStatus_rt(0x8D40);
+        scene_fbo_ready = status == 0x8CD5;
+        if (!scene_fbo_ready) printf("ERROR: Scene framebuffer incomplete (status=0x%04X, precision=%s)\n", status, hdr_rendering ? "HDR" : "LDR");
         glBindFramebuffer_rt(0x8D40, 0);
     }
     if (!scene_fbo_ready) {
@@ -3784,17 +3798,21 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, post_texture, 0);
-        bool post_ready = glCheckFramebufferStatus_rt(0x8D40) == 0x8CD5;
+        unsigned int target_status = glCheckFramebufferStatus_rt(0x8D40);
+        bool post_ready = target_status == 0x8CD5;
+        if (!post_ready) printf("ERROR: Post framebuffer incomplete (status=0x%04X precision=%s)\n", target_status, hdr_rendering ? "HDR" : "LDR");
 
         glGenFramebuffers_rt(1, &history_fbo);
         glBindFramebuffer_rt(0x8D40, history_fbo);
         glGenTextures(1, &history_texture);
         glBindTexture(GL_TEXTURE_2D, history_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, history_color_internal_format, config.width, config.height, 0, GL_RGB, scene_color_type, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, scene_color_internal_format, config.width, config.height, 0, GL_RGBA, scene_color_type, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, history_texture, 0);
-        post_ready = post_ready && glCheckFramebufferStatus_rt(0x8D40) == 0x8CD5;
+        target_status = glCheckFramebufferStatus_rt(0x8D40);
+        if (target_status != 0x8CD5) printf("ERROR: History framebuffer incomplete (status=0x%04X precision=%s)\n", target_status, hdr_rendering ? "HDR" : "LDR");
+        post_ready = post_ready && target_status == 0x8CD5;
         glGenFramebuffers_rt(1, &layer_fbo);
         glBindFramebuffer_rt(0x8D40, layer_fbo);
         glGenTextures(1, &layer_texture);
@@ -3807,7 +3825,9 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindRenderbuffer_rt(0x8D41, layer_depth);
         glRenderbufferStorage_rt(0x8D41, 0x81A5, config.width, config.height);
         glFramebufferRenderbuffer_rt(0x8D40, 0x8D00, 0x8D41, layer_depth);
-        post_ready = post_ready && glCheckFramebufferStatus_rt(0x8D40) == 0x8CD5;
+        target_status = glCheckFramebufferStatus_rt(0x8D40);
+        if (target_status != 0x8CD5) printf("ERROR: Layer framebuffer incomplete (status=0x%04X precision=%s)\n", target_status, hdr_rendering ? "HDR" : "LDR");
+        post_ready = post_ready && target_status == 0x8CD5;
         if (post_ready) {
             glBindFramebuffer_rt(0x8D40, history_fbo);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3980,6 +4000,13 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     
     // Compile sprite shader
     rev::shader::Program* sprite_shader = rev::shader::CompileFromSource(sprite_vertex_shader, sprite_fragment_shader);
+    rev::shader::Program* presentation_shader = hdr_rendering
+        ? rev::shader::CompileFromSource(vertex_shader, presentation_fragment_shader) : nullptr;
+    if (hdr_rendering && !presentation_shader) {
+        printf("ERROR: HDR presentation shader failed to compile\n");
+        rev::platform::DestroyIntroWindow(window);
+        return -1;
+    }
     rev::shader::Program* shader_text_shader = nullptr;
 #if HIMYM_USE_SHADER_TEXT
     if (shader_text_cue_count > 0)
@@ -4123,15 +4150,20 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                 glGenTextures(2, pass_state.textures);
                 for (int target = 0; target < 2; ++target) {
                     glBindTexture(GL_TEXTURE_2D, pass_state.textures[target]);
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, pass_state.width, pass_state.height,
-                                 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    glTexImage2D(GL_TEXTURE_2D, 0, scene_color_internal_format, pass_state.width, pass_state.height,
+                                 0, GL_RGBA, scene_color_type, nullptr);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
                     glBindFramebuffer_rt(0x8D40, pass_state.fbos[target]);
                     glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, pass_state.textures[target], 0);
-                    if (glCheckFramebufferStatus_rt(0x8D40) != 0x8CD5) state.valid = false;
+                    const unsigned int status = glCheckFramebufferStatus_rt(0x8D40);
+                    if (status != 0x8CD5) {
+                        printf("ERROR: Shader pipeline framebuffer incomplete (pipeline=%d pass=%d buffer=%d status=0x%04X precision=%s)\n",
+                               pipeline_index, pass_index, target, status, hdr_rendering ? "HDR" : "LDR");
+                        state.valid = false;
+                    }
                     glClearColor(0, 0, 0, 0);
                     glClear(GL_COLOR_BUFFER_BIT);
                 }
@@ -7992,12 +8024,27 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     output_h = (int)((float)output_w / target_aspect + 0.5f);
                     output_y = (wh_output - output_h) / 2;
                 }
-                glBindFramebuffer_rt(0x8CA8, source_fbo); // GL_READ_FRAMEBUFFER
-                glBindFramebuffer_rt(0x8CA9, 0); // GL_DRAW_FRAMEBUFFER
-                glBlitFramebuffer_rt(0, 0, config.width, config.height,
-                                     output_x, output_y, output_x + output_w, output_y + output_h,
-                                     0x00004000, 0x2600);
+                if (hdr_rendering && presentation_shader) {
+                    glBindFramebuffer_rt(0x8D40, 0);
+                    glViewport(output_x, output_y, output_w, output_h);
+                    glDisable(GL_DEPTH_TEST);
+                    glDisable(GL_BLEND);
+                    glBindVertexArray(vao);
+                    rev::shader::Use(presentation_shader);
+                    rev::shader::SetInt(presentation_shader, rev::shader::GetUniformLocation(presentation_shader, "u_scene"), 0);
+                    rev::shader::SetInt(presentation_shader, rev::shader::GetUniformLocation(presentation_shader, "u_hdr"), 1);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, source_texture);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                } else {
+                    glBindFramebuffer_rt(0x8CA8, source_fbo); // GL_READ_FRAMEBUFFER
+                    glBindFramebuffer_rt(0x8CA9, 0); // GL_DRAW_FRAMEBUFFER
+                    glBlitFramebuffer_rt(0, 0, config.width, config.height,
+                                         output_x, output_y, output_x + output_w, output_y + output_h,
+                                         0x00004000, 0x2600);
+                }
                 if (history_fbo) {
+                    glBindFramebuffer_rt(0x8CA8, source_fbo);
                     glBindFramebuffer_rt(0x8CA9, history_fbo);
                     glBlitFramebuffer_rt(0, 0, config.width, config.height,
                                          0, 0, config.width, config.height,
@@ -8144,6 +8191,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     if (post_shader) {
         rev::shader::DestroyProgram(post_shader);
     }
+    if (presentation_shader) rev::shader::DestroyProgram(presentation_shader);
     for (int ii = 0; ii < image_cue_count; ++ii) {
         if (image_texes[ii].texture_id != 0) {
             glDeleteTextures(1, &image_texes[ii].texture_id);

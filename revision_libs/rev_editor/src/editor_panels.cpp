@@ -1308,6 +1308,19 @@ void RenderProperties(EditorContext* editor) {
     if (properties_visible) {
         ImGui::Text("Runtime");
         ImGui::Separator();
+        static const char* kRenderingPrecision[] = { "LDR (RGBA8)", "HDR (RGBA16F)" };
+        int rendering_precision = editor->project->rendering_precision;
+        if (ImGui::Combo("Rendering Precision", &rendering_precision, kRenderingPrecision, 2)) {
+            editor->project->rendering_precision = rendering_precision;
+            editor->project->modified = true;
+            if (editor->preview_initialized) {
+                const int width = editor->preview_width;
+                const int height = editor->preview_height;
+                CleanupPreview(editor);
+                InitializePreview(editor, width, height);
+            }
+        }
+        ImGui::TextDisabled("HDR tone maps only when presenting the final frame.");
         bool runtime_fullscreen = editor->project->runtime_fullscreen;
         if (ImGui::Checkbox("Fullscreen", &runtime_fullscreen)) {
             editor->project->runtime_fullscreen = runtime_fullscreen;
