@@ -32,6 +32,8 @@ void RenderTextModal(EditorContext* editor);
 void RenderScrollTextModal(EditorContext* editor);
 void RenderShaderTextModal(EditorContext* editor);
 void RenderMeshModal(EditorContext* editor);
+bool DrawSharedAssetFxSection(EditorContext* editor, rev::runtime::AssetFxConfig* asset_fx,
+                              const char* id, int cue_type);
 void RenderLayerPostEffects(EditorContext* editor, LayerPostEffect* effects, int* effect_count,
 							bool* modified, const char* id_prefix, int cue_type, int cue_index);
 

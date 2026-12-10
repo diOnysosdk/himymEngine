@@ -20,7 +20,11 @@ typedef void (APIENTRY *DeleteFramebuffersProc)(GLsizei, const GLuint*);
 typedef void (APIENTRY *UniformMatrix4fvProc)(GLint, GLsizei, GLboolean, const GLfloat*);
 typedef void (APIENTRY *ActiveTextureProc)(GLenum);
 
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+static const int kShadowSize = 2048;
+#else
 static const int kShadowSize = 1024;
+#endif
 
 static const char* kDepthVertex = R"(
 #version 330 core

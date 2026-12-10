@@ -11,6 +11,9 @@ namespace editor {
 
 // Types shared with the runtime (single source of truth in rev_runtime)
 using rev::runtime::ColorRGB;
+using rev::runtime::ShaderCue;
+using rev::runtime::NoiseSettings;
+using rev::runtime::NoiseTextureSettings;
 using rev::runtime::ImageCue;
 using rev::runtime::AnimatedSpriteCue;
 using rev::runtime::PixelCue;
@@ -105,93 +108,6 @@ struct PostEffect {
 struct EditorContext;
 struct ProjectData;
 struct SceneBlock;
-struct ShaderCue;
-
-struct NoiseSettings {
-    int enabled;
-    int type;
-    float scale;
-    float strength;
-    float octaves;
-    float lacunarity;
-    float gain;
-    float warp;
-    float speed_x;
-    float speed_y;
-    float seed;
-    float contrast;
-};
-
-struct NoiseTextureSettings {
-    char paths[4][512];
-};
-
-// Shader cue data (per shader instance)
-struct ShaderCue {
-    int shader_scene_id;           // Shader preset ID
-    int shader_pipeline_index = -1; // -1 = preset-only, otherwise project pipeline
-    char shader_name[64];          // Friendly name
-    
-    // Palette colors
-    ColorRGB palette_low;
-    ColorRGB palette_mid;
-    ColorRGB palette_high;
-    
-    // Parameters
-    float speed;
-    float intensity;
-    float warp;
-    float exposure_base;
-    float exposure_ramp;
-    float fade_base;
-    float fade_ramp;
-
-    // Virtual 3D coordinates used by procedural shader presets.
-    float position_x;
-    float position_y;
-    float position_z;
-    float rotation_x;
-    float rotation_y;
-    float rotation_z;
-    float motion_x;
-    float motion_y;
-    float motion_z;
-
-    NoiseSettings noise;
-    NoiseTextureSettings noise_textures;
-    
-    // Timing (scene-relative seconds)
-    float cue_start;
-    float cue_end;              // -1.0 = implicit scene end
-    float fade_in;
-    float fade_out;
-    
-    // Layer controls
-    int layer_role;             // 0=background, 1=overlay
-    float opacity;
-    int blend_mode;             // 0=alpha, 1=additive, 2=multiply, 3=screen, 4=dst-src, 5=src-dst
-    int layer_order;            // Draw order (lower first)
-    
-    // Curve assignments (-1 = no curve)
-    int curve_speed;
-    int curve_intensity;
-    int curve_warp;
-    int curve_exposure;
-    int curve_fade;
-    int curve_palette_low_r;
-    int curve_palette_low_g;
-    int curve_palette_low_b;
-    int curve_palette_mid_r;
-    int curve_palette_mid_g;
-    int curve_palette_mid_b;
-    int curve_palette_high_r;
-    int curve_palette_high_g;
-    int curve_palette_high_b;
-    int curve_opacity;
-    int curve_exposure_ramp;
-    int curve_fade_ramp;
-};
-
 // (ImageCue, TextCue, MusicCue come from rev_runtime — see using declarations above)
 
 // Scene block (timeline segment)
@@ -250,6 +166,7 @@ struct SceneBlock {
 
         LayerPostEffect scene_layer_post_effects[rev::runtime::kMaxLayerPostEffects];
         int scene_layer_post_effect_count;
+        rev::runtime::AssetFxConfig scene_asset_fx;
 };
 
 // Project data structure
@@ -287,6 +204,7 @@ struct ProjectData {
     bool  runtime_fullscreen;   // true = launch compiled intro fullscreen
     int   runtime_window_divisor; // windowed output: 1, 2, 4, or 8 relative to 1920x1080
     char  runtime_title[128];   // title shown by the compiled runtime window
+    rev::runtime::EnvironmentSettings environment;
     AudioEffects audio_effects;
 };
 
@@ -339,11 +257,14 @@ struct EditorContext {
     unsigned int post_history_texture;
     unsigned int layer_fbo;
     unsigned int layer_texture;
+    unsigned int layer_depth;
     bool post_frame_rendered;
     unsigned int preview_vao;        // Dummy VAO required by OpenGL 3.3 core for gl_VertexID draws
     int preview_width;
     int preview_height;
     bool preview_initialized;
+    int shader_palette_picker_target; // 0 = inactive, 1 = low, 2 = mid, 3 = high
+    bool shader_palette_picker_apply_pending;
     void* preview_shader;            // rev::shader::Program* for fullscreen shader
     void* sprite_shader;             // rev::shader::Program* for sprite rendering
     void* shader_text_shader;        // texture-free 5x7 text rendering

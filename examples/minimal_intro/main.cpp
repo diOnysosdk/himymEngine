@@ -100,6 +100,9 @@ using rev::runtime::ImageTexture;
 using rev::runtime::TextCue;
 using rev::runtime::ScrollTextCue;
 using rev::runtime::ShaderTextCue;
+using rev::runtime::ShaderCue;
+using rev::runtime::NoiseSettings;
+using rev::runtime::NoiseTextureSettings;
 using rev::runtime::TextTexture;
 using rev::runtime::TextGlyphAtlas;
 using rev::runtime::TextGlyph;
@@ -159,6 +162,7 @@ struct RuntimeSceneLayerPostEffects {
     float scene_end;
     rev::runtime::LayerPostEffect effects[rev::runtime::kMaxLayerPostEffects];
     int effect_count;
+    rev::runtime::AssetFxConfig asset_fx;
 };
 
 struct RuntimeSceneMenu {
@@ -446,83 +450,10 @@ static float ComputeShaderCueEnvelope(float local_time, float cue_duration, floa
     return env;
 }
 
-struct NoiseSettings {
-    int enabled;
-    int type;
-    float scale;
-    float strength;
-    float octaves;
-    float lacunarity;
-    float gain;
-    float warp;
-    float speed_x;
-    float speed_y;
-    float seed;
-    float contrast;
-};
-
-struct NoiseTextureSettings {
-    char paths[4][512];
-};
-
 // Keep standalone playback comfortably above the editor's normal authored cue
 // count. The editor owns shader cues dynamically, so this is the runtime cap
 // for the exported project as a whole (not a per-scene limit).
 static constexpr int kMaxShaderCues = 64;
-
-// Shader cue data structure (runtime-local; editor uses its own ShaderCue with more fields)
-struct ShaderCue {
-    int shader_scene_id;
-    int shader_pipeline_index;
-    float palette_low[3];
-    float palette_mid[3];
-    float palette_high[3];
-    float speed;
-    float intensity;
-    float warp;
-    float exposure_base;
-    float exposure_ramp;
-    float fade_base;
-    float fade_ramp;
-    float position_x;
-    float position_y;
-    float position_z;
-    float rotation_x;
-    float rotation_y;
-    float rotation_z;
-    float motion_x;
-    float motion_y;
-    float motion_z;
-    NoiseSettings noise;
-    NoiseTextureSettings noise_textures;
-    float cue_start;
-    float cue_end;
-    float fade_in;
-    float fade_out;
-    int layer_role;
-    float opacity;
-    int blend_mode;
-    int layer_order;
-    
-    // Curve assignments (-1 = no curve)
-    int curve_speed;
-    int curve_intensity;
-    int curve_warp;
-    int curve_exposure;
-    int curve_fade;
-    int curve_palette_low_r;
-    int curve_palette_low_g;
-    int curve_palette_low_b;
-    int curve_palette_mid_r;
-    int curve_palette_mid_g;
-    int curve_palette_mid_b;
-    int curve_palette_high_r;
-    int curve_palette_high_g;
-    int curve_palette_high_b;
-    int curve_opacity;
-    int curve_exposure_ramp;
-    int curve_fade_ramp;
-};
 
 struct ShaderProgramState {
     rev::shader::Program* prog;
@@ -741,6 +672,37 @@ bool LoadShaderCue(const char* path, ShaderCue* cue) {
     return found;
 }
 
+static void ParseAssetFxPipe(const char* data, const char* asset_path,
+                             rev::runtime::AssetFxConfig* asset_fx);
+
+static void ParseTextColorAnimationPipe(const char* data,
+                                        rev::runtime::TextColorAnimation* animation) {
+    rev::runtime::InitializeTextColorAnimation(animation);
+    const char* tag = data ? strstr(data, "|textcolor:") : nullptr;
+    if (!tag) return;
+    sscanf_s(tag + 11, "%d,%f,%f,%f,%d,%d,%d,%f,%f,%f,%f",
+             &animation->enabled, &animation->color_b.r, &animation->color_b.g,
+             &animation->color_b.b, &animation->waveform, &animation->time_direction,
+             &animation->spatial_direction, &animation->speed, &animation->spatial_cycles,
+             &animation->phase, &animation->amount);
+    const char* gradient = strstr(data, "|textgradient:");
+    if (!gradient) { animation->stop_count = 0; return; }
+    const char* cursor = gradient + 14;
+    int count = 0;
+    if (sscanf_s(cursor, "%d,%d", &animation->playback_mode, &count) != 2) return;
+    if (count < 2) count = 2;
+    if (count > rev::runtime::kMaxTextColorStops) count = rev::runtime::kMaxTextColorStops;
+    animation->stop_count = count;
+    cursor = strchr(cursor, ';');
+    for (int i = 0; cursor && i < count; ++i) {
+        ++cursor;
+        sscanf_s(cursor, "%f,%f,%f,%f", &animation->stop_positions[i],
+                 &animation->stop_colors[i].r, &animation->stop_colors[i].g,
+                 &animation->stop_colors[i].b);
+        cursor = strchr(cursor, ';');
+    }
+}
+
 // Load ALL shader cues from cues.txt (for multi-scene support)
 int LoadAllShaderCues(const char* path, ShaderCue* cues, int max_cues) {
     FILE* f = nullptr;
@@ -767,6 +729,7 @@ int LoadAllShaderCues(const char* path, ShaderCue* cues, int max_cues) {
         
         if (in_shader_cues && start[0] != '#' && start[0] != '\0' && start[0] != '\n') {
             ShaderCue* cue = &cues[count];
+            rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
             
             // Initialize curve fields to -1 (no curve)
             cue->curve_speed = cue->curve_intensity = cue->curve_warp = -1;
@@ -822,6 +785,7 @@ int LoadAllShaderCues(const char* path, ShaderCue* cues, int max_cues) {
                 &cue->noise.gain, &cue->noise.warp, &cue->noise.speed_x,
                 &cue->noise.speed_y, &cue->noise.seed, &cue->noise.contrast);
             ParseShaderNoiseMapPaths(start, cue->noise_textures.paths);
+            ParseAssetFxPipe(start, nullptr, &cue->asset_fx);
             
             if (parsed >= 14) {  // At least old format (14 basic fields)
                 LOGV("[LoadAllShaderCues] Loaded cue %d: shader_id=%d, time=%.1f-%.1f\n", 
@@ -834,6 +798,9 @@ int LoadAllShaderCues(const char* path, ShaderCue* cues, int max_cues) {
     fclose(f);
     return count;
 }
+
+static void ParseAssetFxPipe(const char* data, const char* asset_path,
+                             rev::runtime::AssetFxConfig* asset_fx);
 
 // Load ALL mesh cues from cues.txt (supports multiple 3D assets)
 #if HIMYM_USE_MESH
@@ -863,6 +830,7 @@ int LoadAllMeshCues(const char* path, MeshCue* cues, int max_cues) {
 
         MeshCue* cue = &cues[count];
         memset(cue, 0, sizeof(MeshCue));
+        rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
         cue->scale[0] = cue->scale[1] = cue->scale[2] = 1.0f;
         cue->metallic = 0.0f;
         cue->roughness = 0.5f;
@@ -911,6 +879,7 @@ int LoadAllMeshCues(const char* path, MeshCue* cues, int max_cues) {
             &cue->curve_mesh_size, &cue->curve_metallic, &cue->curve_roughness,
             &cue->fov_deg, &cue->cull_mode, &cue->curve_fov,
             &cue->use_imported_light, &cue->use_imported_camera);
+        ParseAssetFxPipe(pipe2 + 1, cue->asset_path, &cue->asset_fx);
 
         if (n >= 18) {
             LOGV("[LoadAllMeshCues] Loaded cue %d: key=%s type=%d time=%.1f-%.1f\n",
@@ -945,6 +914,9 @@ static void ParseScrollGlyphAssetRefs(const char* fields, ScrollTextCue* cue)
     }
 }
 
+static void ParseAssetFxPipe(const char* data, const char* asset_path,
+                             rev::runtime::AssetFxConfig* asset_fx);
+
 // Load ALL text cues from cues.txt
 int LoadAllTextCues(const char* path, TextCue* cues, int max_cues) {
     FILE* f = nullptr;
@@ -970,6 +942,8 @@ int LoadAllTextCues(const char* path, TextCue* cues, int max_cues) {
         cue->alignment = rev::runtime::TextAlignmentCenter;
         cue->curve_x = cue->curve_y = cue->curve_size = -1;
         cue->curve_color_r = cue->curve_color_g = cue->curve_color_b = -1;
+        rev::runtime::InitializeTextColorAnimation(&cue->color_animation);
+        rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
         InitializeTextAnimationConfig(&cue->animation);
 
         char* pipe1 = strchr(s, '|');
@@ -1080,6 +1054,9 @@ int LoadAllTextCues(const char* path, TextCue* cues, int max_cues) {
                 if (parsed >= 22) strncpy_s(cue->baked_asset_path, baked_asset_path, _TRUNCATE);
             }
 
+            ParseTextColorAnimationPipe(pipe2 + 1, &cue->color_animation);
+            char* reveal_extension = strstr(pipe2 + 1, "|reveal:");
+            if (reveal_extension) *reveal_extension = '\0';
             char* animation_payload = pipe2 + 1;
             for (int field = 0; field < 30 && animation_payload; ++field) {
                 animation_payload = strchr(animation_payload, '|');
@@ -1088,7 +1065,7 @@ int LoadAllTextCues(const char* path, TextCue* cues, int max_cues) {
             if (animation_payload && *animation_payload) {
                 char* line_end = strpbrk(animation_payload, "\r\n");
                 if (line_end) *line_end = '\0';
-                char* alignment_separator = strrchr(animation_payload, '|');
+                char* alignment_separator = strstr(animation_payload, "|align=");
                 if (alignment_separator) {
                     int alignment = rev::runtime::TextAlignmentCenter;
                     if (sscanf_s(alignment_separator + 1, "align=%d", &alignment) == 1 &&
@@ -1099,6 +1076,11 @@ int LoadAllTextCues(const char* path, TextCue* cues, int max_cues) {
                     }
                 }
                 ParseTextAnimationConfig(animation_payload, &cue->animation);
+            }
+
+            if (reveal_extension) {
+                *reveal_extension = '|';
+                ParseAssetFxPipe(reveal_extension, cue->baked_asset_path, &cue->asset_fx);
             }
 
             count++;
@@ -1137,7 +1119,11 @@ int LoadAllShaderTextCues(const char* path, ShaderTextCue* cues, int max_cues) {
             &cue->curve_x, &cue->curve_y, &cue->curve_size,
             &cue->curve_color_r, &cue->curve_color_g, &cue->curve_color_b,
             &cue->curve_opacity, &cue->curve_speed, &cue->curve_spacing);
-        if (parsed >= 15) ++count;
+        if (parsed >= 15) {
+            ParseTextColorAnimationPipe(pipe + 1, &cue->color_animation);
+            ParseAssetFxPipe(pipe + 1, nullptr, &cue->asset_fx);
+            ++count;
+        }
     }
     fclose(f);
     return count;
@@ -1175,6 +1161,8 @@ int LoadAllScrollTextCues(const char* path, ScrollTextCue* cues, int max_cues) {
         cue->curve_color_r = cue->curve_color_g = cue->curve_color_b = -1;
         cue->curve_wave_amp = cue->curve_wave_freq = cue->curve_jitter_amp = cue->curve_jitter_freq = -1;
         cue->curve_wave_length = -1;
+        rev::runtime::InitializeTextColorAnimation(&cue->color_animation);
+        rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
 
         char* pipe1 = strchr(s, '|');
         if (!pipe1) continue;
@@ -1261,6 +1249,11 @@ int LoadAllScrollTextCues(const char* path, ScrollTextCue* cues, int max_cues) {
             if (parsed >= 41) strncpy_s(cue->baked_asset_path, baked_asset_path, _TRUNCATE);
         }
 
+        ParseTextColorAnimationPipe(pipe2 + 1, &cue->color_animation);
+        char* text_color_extension = strstr(pipe2 + 1, "|textcolor:");
+        char* reveal_extension = strstr(pipe2 + 1, "|reveal:");
+        if (reveal_extension) *reveal_extension = '\0';
+        if (text_color_extension) *text_color_extension = '\0';
         ParseScrollGlyphAssetRefs(pipe2 + 1, cue);
         char* last_separator = strrchr(pipe2 + 1, '|');
         if (last_separator) {
@@ -1298,6 +1291,10 @@ int LoadAllScrollTextCues(const char* path, ScrollTextCue* cues, int max_cues) {
             }
         }
         if (parsed >= 12) {
+            if (reveal_extension) {
+                *reveal_extension = '|';
+                ParseAssetFxPipe(reveal_extension, cue->baked_asset_path, &cue->asset_fx);
+            }
             count++;
         }
     }
@@ -1367,8 +1364,10 @@ static int LoadSceneLayerPostEffects(const char* path,
 
         RuntimeSceneLayerPostEffects& scene = scenes[count];
         scene.effect_count = 0;
+        rev::runtime::InitializeAssetFxConfig(&scene.asset_fx);
         if (sscanf_s(start, "%f|%f", &scene.scene_start, &scene.scene_end) == 2) {
             ParseLayerPostEffectsPipe(start, 2, scene.effects, &scene.effect_count);
+            ParseAssetFxPipe(start, nullptr, &scene.asset_fx);
             ++count;
         }
     }
@@ -1433,6 +1432,42 @@ static void ParseAssetShadersPipe(char* data, int base_field_count,
     }
 }
 
+static void ParseAssetFxPipe(const char* data, const char* asset_path,
+                             rev::runtime::AssetFxConfig* asset_fx) {
+    if (!data || !asset_fx) return;
+    rev::runtime::InitializeAssetFxConfig(asset_fx);
+    rev::runtime::RevealEffect& fx = asset_fx->reveal;
+    const char* reveal = strstr(data, "|reveal:");
+    if (reveal) {
+        int enabled = 0, invert = 0;
+        sscanf_s(reveal + 8, "%d,%d,%f,%d,%f,%f,%f,%f,%d,%f,%d,%63[^|\r\n]",
+            &enabled, &fx.type, &fx.progress, &invert, &fx.angle, &fx.softness,
+            &fx.scale, &fx.density, &fx.seed, &fx.pixel_size, &fx.curve_progress,
+            fx.mask_asset_key, (unsigned)_countof(fx.mask_asset_key));
+        fx.enabled = enabled != 0; fx.invert = invert != 0;
+        if (strcmp(fx.mask_asset_key, "-") == 0) fx.mask_asset_key[0] = '\0';
+        if (fx.mask_asset_key[0] && asset_path) {
+            strncpy_s(fx.mask_asset_path, asset_path, _TRUNCATE);
+            char* slash = strrchr(fx.mask_asset_path, '/');
+            char* backslash = strrchr(fx.mask_asset_path, '\\');
+            if (backslash && (!slash || backslash > slash)) slash = backslash;
+            if (slash) strcpy_s(slash + 1, sizeof(fx.mask_asset_path) - (size_t)(slash + 1 - fx.mask_asset_path), fx.mask_asset_key);
+            else strncpy_s(fx.mask_asset_path, fx.mask_asset_key, _TRUNCATE);
+        }
+    }
+    const char* v2 = strstr(data, "|assetfx2:");
+    if (v2) {
+        int glow = 0;
+        sscanf_s(v2 + 10, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%d,%d,%d,%d",
+            &fx.origin[0], &fx.origin[1], &fx.frequency, &fx.edge_width,
+            &fx.edge_color[0], &fx.edge_color[1], &fx.edge_color[2], &fx.edge_color[3],
+            &fx.edge_intensity, &glow, &fx.target_color[0], &fx.target_color[1],
+            &fx.target_color[2], &fx.color_tolerance, &fx.direction, &fx.coordinate_space,
+            &fx.rgb_channel, &fx.procedural_id, &fx.custom_glsl_id);
+        fx.edge_glow = glow != 0;
+    }
+}
+
 // Load ALL image cues from cues.txt
 int LoadAllImageCues(const char* path, ImageCue* cues, int max_cues) {
     FILE* f = nullptr;
@@ -1453,6 +1488,8 @@ int LoadAllImageCues(const char* path, ImageCue* cues, int max_cues) {
         ImageCue* cue = &cues[count];
         memset(cue, 0, sizeof(ImageCue));
         cue->curve_x = cue->curve_y = cue->curve_scale = cue->curve_opacity = -1;
+        cue->curve_rotation = -1;
+        rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
 
         char* pipe1 = strchr(s, '|');
         if (!pipe1) continue;
@@ -1489,6 +1526,40 @@ int LoadAllImageCues(const char* path, ImageCue* cues, int max_cues) {
                                       cue->post_effects, &cue->post_effect_count);
             ParseAssetShadersPipe(pipe2 + 1, scanned >= 19 ? 19 : 17,
                                   cue->shaders, &cue->shader_count);
+            char* reveal = strstr(pipe2 + 1, "|reveal:");
+            if (reveal) {
+                int enabled = 0, invert = 0;
+                sscanf_s(reveal + 8, "%d,%d,%f,%d,%f,%f,%f,%f,%d,%f,%d,%63[^|\r\n]",
+                    &enabled, &cue->asset_fx.reveal.type, &cue->asset_fx.reveal.progress, &invert,
+                    &cue->asset_fx.reveal.angle, &cue->asset_fx.reveal.softness, &cue->asset_fx.reveal.scale,
+                    &cue->asset_fx.reveal.density, &cue->asset_fx.reveal.seed, &cue->asset_fx.reveal.pixel_size,
+                    &cue->asset_fx.reveal.curve_progress, cue->asset_fx.reveal.mask_asset_key,
+                    (unsigned)_countof(cue->asset_fx.reveal.mask_asset_key));
+                cue->asset_fx.reveal.enabled = enabled != 0;
+                cue->asset_fx.reveal.invert = invert != 0;
+                if (strcmp(cue->asset_fx.reveal.mask_asset_key, "-") == 0) cue->asset_fx.reveal.mask_asset_key[0] = '\0';
+                if (cue->asset_fx.reveal.mask_asset_key[0]) {
+                    strncpy_s(cue->asset_fx.reveal.mask_asset_path, cue->asset_path, _TRUNCATE);
+                    char* slash = strrchr(cue->asset_fx.reveal.mask_asset_path, '/');
+                    char* backslash = strrchr(cue->asset_fx.reveal.mask_asset_path, '\\');
+                    if (backslash && (!slash || backslash > slash)) slash = backslash;
+                    if (slash) strcpy_s(slash + 1, sizeof(cue->asset_fx.reveal.mask_asset_path) - (size_t)(slash + 1 - cue->asset_fx.reveal.mask_asset_path), cue->asset_fx.reveal.mask_asset_key);
+                    else strncpy_s(cue->asset_fx.reveal.mask_asset_path, cue->asset_fx.reveal.mask_asset_key, _TRUNCATE);
+                }
+            }
+            char* asset_fx2 = strstr(pipe2 + 1, "|assetfx2:");
+            if (asset_fx2) {
+                int edge_glow = 0;
+                sscanf_s(asset_fx2 + 10, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%d,%d,%d,%d",
+                    &cue->asset_fx.reveal.origin[0], &cue->asset_fx.reveal.origin[1], &cue->asset_fx.reveal.frequency,
+                    &cue->asset_fx.reveal.edge_width, &cue->asset_fx.reveal.edge_color[0], &cue->asset_fx.reveal.edge_color[1],
+                    &cue->asset_fx.reveal.edge_color[2], &cue->asset_fx.reveal.edge_color[3], &cue->asset_fx.reveal.edge_intensity,
+                    &edge_glow, &cue->asset_fx.reveal.target_color[0], &cue->asset_fx.reveal.target_color[1],
+                    &cue->asset_fx.reveal.target_color[2], &cue->asset_fx.reveal.color_tolerance,
+                    &cue->asset_fx.reveal.direction, &cue->asset_fx.reveal.coordinate_space, &cue->asset_fx.reveal.rgb_channel,
+                    &cue->asset_fx.reveal.procedural_id, &cue->asset_fx.reveal.custom_glsl_id);
+                cue->asset_fx.reveal.edge_glow = edge_glow != 0;
+            }
             count++;
         }
     }
@@ -1553,6 +1624,11 @@ int LoadAllAnimatedSpriteCues(const char* path, AnimatedSpriteCue* cues, int max
                                       cue->post_effects, &cue->post_effect_count);
             ParseAssetShadersPipe(pipe3 + 1, parsed >= 23 ? 23 : 21,
                                   cue->shaders, &cue->shader_count);
+            char first_frame_path[512] = {};
+            size_t first_frame_length = strcspn(cue->frame_paths_csv, ";");
+            if (first_frame_length >= sizeof(first_frame_path)) first_frame_length = sizeof(first_frame_path) - 1;
+            strncpy_s(first_frame_path, cue->frame_paths_csv, first_frame_length);
+            ParseAssetFxPipe(pipe3 + 1, first_frame_path, &cue->asset_fx);
             ++count;
         }
     }
@@ -1605,6 +1681,7 @@ int LoadAllPixelCues(const char* path, PixelCue* cues, int max_cues) {
                                       cue->post_effects, &cue->post_effect_count);
             ParseAssetShadersPipe(pipe2 + 1, parsed >= 22 ? 22 : 7,
                                   cue->shaders, &cue->shader_count);
+            ParseAssetFxPipe(pipe2 + 1, cue->asset_path, &cue->asset_fx);
             ++count;
         }
     }
@@ -1641,6 +1718,7 @@ int LoadAllPixelEmitterCues(const char* path, PixelEmitterCue* cues, int max_cue
         cue->curve_speed_min = cue->curve_speed_max = -1;
         cue->curve_lifetime_min = cue->curve_lifetime_max = -1;
         cue->curve_scale_min = cue->curve_scale_max = -1;
+        rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
         char* pipe1 = strchr(s, '|');
         if (!pipe1) continue;
         *pipe1 = '\0';
@@ -1667,7 +1745,7 @@ int LoadAllPixelEmitterCues(const char* path, PixelEmitterCue* cues, int max_cue
             cue->attachment_node_name, (unsigned)sizeof(cue->attachment_node_name),
             &cue->attachment_offset[0], &cue->attachment_offset[1],
             &cue->attachment_offset[2], &cue->attachment_axis);
-        if (parsed >= 23) ++count;
+        if (parsed >= 23) { ParseAssetFxPipe(pipe2 + 1, cue->asset_path, &cue->asset_fx); ++count; }
     }
     fclose(f);
     return count;
@@ -1809,6 +1887,7 @@ struct RuntimePlaybackSettings {
     bool runtime_fullscreen;
     int runtime_window_divisor;
     char runtime_title[128];
+    rev::runtime::EnvironmentSettings environment;
     rev::runtime::AudioEffects audio_effects;
 };
 
@@ -1821,6 +1900,7 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
     settings->runtime_fullscreen = true;
     settings->runtime_window_divisor = 1;
     strncpy_s(settings->runtime_title, sizeof(settings->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
+    rev::runtime::InitializeEnvironmentSettings(&settings->environment);
     rev::runtime::InitializeAudioEffects(&settings->audio_effects);
 
     FILE* f = nullptr;
@@ -1866,6 +1946,19 @@ bool LoadRuntimePlaybackSettings(const char* path, RuntimePlaybackSettings* sett
                 settings->runtime_window_divisor != 4 && settings->runtime_window_divisor != 8) {
                 settings->runtime_window_divisor = 1;
             }
+        } else if (sscanf_s(s, "environment_enabled=%d", &bool_value) == 1) {
+            settings->environment.enabled = bool_value != 0;
+        } else if (strncmp(s, "environment_asset_key=", 22) == 0) {
+            strncpy_s(settings->environment.asset_key, sizeof(settings->environment.asset_key), s + 22, _TRUNCATE);
+            settings->environment.asset_key[strcspn(settings->environment.asset_key, "\r\n")] = '\0';
+        } else if (strncmp(s, "environment_asset_path=", 23) == 0) {
+            strncpy_s(settings->environment.asset_path, sizeof(settings->environment.asset_path), s + 23, _TRUNCATE);
+            settings->environment.asset_path[strcspn(settings->environment.asset_path, "\r\n")] = '\0';
+        } else if (sscanf_s(s, "environment_intensity=%f", &settings->environment.intensity) == 1) {
+        } else if (sscanf_s(s, "environment_rotation=%f", &settings->environment.rotation_degrees) == 1) {
+        } else if (sscanf_s(s, "environment_background_visible=%d", &bool_value) == 1) {
+            settings->environment.background_visible = bool_value != 0;
+        } else if (sscanf_s(s, "environment_background_exposure=%f", &settings->environment.background_exposure) == 1) {
             found = true;
         } else if (strncmp(s, "runtime_title=", 14) == 0) {
             char* title = s + 14;
@@ -2056,10 +2149,26 @@ void main() {
     gl_Position = vec4(x, y, 0.0, 1.0);
 }
 )";
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+const char* environment_background_fragment_shader = R"(
+#version 330 core
+in vec2 uv;
+out vec4 fragColor;
+uniform sampler2D u_environment_map;
+uniform float u_environment_rotation;
+uniform float u_environment_exposure;
+void main() {
+    vec2 environment_uv=vec2(fract(uv.x+u_environment_rotation/6.28318530718),clamp(uv.y,0.0,1.0));
+    vec3 color=texture(u_environment_map,environment_uv).rgb*u_environment_exposure;
+    fragColor=vec4(pow(max(color,vec3(0.0)),vec3(1.0/2.2)),1.0);
+}
+)";
+#endif
 // Sprite vertex shader - textured quad with position/scale
 const char* sprite_vertex_shader = R"(
 #version 330 core
 out vec2 uv;
+out vec2 local_uv;
 uniform vec2 u_position;  // -1 to 1
 uniform vec2 u_size;      // width, height in normalized coords
 uniform float u_rotation; // degrees around the sprite centre
@@ -2069,7 +2178,7 @@ void main() {
     float x = -1.0 + float((gl_VertexID & 1) << 1);
     float y = -1.0 + float((gl_VertexID >> 1) << 1);
     float base_v = (y + 1.0) * 0.5;
-    vec2 local_uv = vec2((x + 1.0) * 0.5, mix(base_v, 1.0 - base_v, u_flip_v));
+    local_uv = vec2((x + 1.0) * 0.5, mix(base_v, 1.0 - base_v, u_flip_v));
     uv = mix(u_uv_rect.xy, u_uv_rect.zw, local_uv);
     float angle = radians(u_rotation);
     float c = cos(angle);
@@ -2088,6 +2197,12 @@ struct SpriteUniformCache {
     int color = -1;
     int uv_rect = -1;
     int rotation = -1;
+    int reveal_enabled = -1, reveal_type = -1, reveal_progress = -1, reveal_invert = -1;
+    int reveal_angle = -1, reveal_softness = -1, reveal_scale = -1, reveal_density = -1;
+    int reveal_seed = -1, reveal_pixel_size = -1, reveal_mask = -1;
+    int reveal_origin = -1, reveal_frequency = -1, reveal_edge_width = -1;
+    int reveal_edge_color = -1, reveal_edge_intensity = -1, reveal_target_color = -1;
+    int reveal_color_tolerance = -1, reveal_rgb_channel = -1;
 };
 
 static bool IsSpriteVisible(float center_x, float center_y, float width, float height)
@@ -2108,8 +2223,68 @@ static SpriteUniformCache GetSpriteUniformCache(rev::shader::Program* program)
         cache.color = rev::shader::GetUniformLocation(program, "u_color_tint");
         cache.uv_rect = rev::shader::GetUniformLocation(program, "u_uv_rect");
         cache.rotation = rev::shader::GetUniformLocation(program, "u_rotation");
+        cache.reveal_enabled = rev::shader::GetUniformLocation(program, "u_reveal_enabled");
+        cache.reveal_type = rev::shader::GetUniformLocation(program, "u_reveal_type");
+        cache.reveal_progress = rev::shader::GetUniformLocation(program, "u_reveal_progress");
+        cache.reveal_invert = rev::shader::GetUniformLocation(program, "u_reveal_invert");
+        cache.reveal_angle = rev::shader::GetUniformLocation(program, "u_reveal_angle");
+        cache.reveal_softness = rev::shader::GetUniformLocation(program, "u_reveal_softness");
+        cache.reveal_scale = rev::shader::GetUniformLocation(program, "u_reveal_scale");
+        cache.reveal_density = rev::shader::GetUniformLocation(program, "u_reveal_density");
+        cache.reveal_seed = rev::shader::GetUniformLocation(program, "u_reveal_seed");
+        cache.reveal_pixel_size = rev::shader::GetUniformLocation(program, "u_reveal_pixel_size");
+        cache.reveal_mask = rev::shader::GetUniformLocation(program, "u_reveal_mask");
+        cache.reveal_origin = rev::shader::GetUniformLocation(program, "u_reveal_origin");
+        cache.reveal_frequency = rev::shader::GetUniformLocation(program, "u_reveal_frequency");
+        cache.reveal_edge_width = rev::shader::GetUniformLocation(program, "u_reveal_edge_width");
+        cache.reveal_edge_color = rev::shader::GetUniformLocation(program, "u_reveal_edge_color");
+        cache.reveal_edge_intensity = rev::shader::GetUniformLocation(program, "u_reveal_edge_intensity");
+        cache.reveal_target_color = rev::shader::GetUniformLocation(program, "u_reveal_target_color");
+        cache.reveal_color_tolerance = rev::shader::GetUniformLocation(program, "u_reveal_color_tolerance");
+        cache.reveal_rgb_channel = rev::shader::GetUniformLocation(program, "u_reveal_rgb_channel");
     }
     return cache;
+}
+
+static void ApplySpriteAssetFx(rev::shader::Program* program,
+                               const rev::runtime::AssetFxConfig& asset_fx,
+                               const rev::curve::Curve* curves, int curve_count,
+                               float cue_time, unsigned int mask_texture = 0)
+{
+    if (!program) return;
+    const SpriteUniformCache u = GetSpriteUniformCache(program);
+    const rev::runtime::RevealEffect& reveal = asset_fx.reveal;
+    float progress = reveal.progress;
+    if (reveal.curve_progress >= 0 && reveal.curve_progress < curve_count && curves) {
+        const rev::curve::Curve& curve = curves[reveal.curve_progress];
+        progress = rev::curve::Evaluate(curve, curve.duration > 0.0f ? cue_time / curve.duration : 0.0f);
+    }
+    if (progress < 0.0f) progress = 0.0f;
+    if (progress > 1.0f) progress = 1.0f;
+    rev::shader::SetInt(program, u.reveal_enabled, reveal.enabled ? 1 : 0);
+    if (!reveal.enabled) return;
+    rev::shader::SetInt(program, u.reveal_type, reveal.type);
+    rev::shader::SetFloat(program, u.reveal_progress, progress);
+    rev::shader::SetInt(program, u.reveal_invert, reveal.invert ? 1 : 0);
+    rev::shader::SetFloat(program, u.reveal_angle, reveal.angle);
+    rev::shader::SetFloat(program, u.reveal_softness, reveal.softness);
+    rev::shader::SetFloat(program, u.reveal_scale, reveal.scale);
+    rev::shader::SetFloat(program, u.reveal_density, reveal.density);
+    rev::shader::SetFloat(program, u.reveal_seed, (float)reveal.seed);
+    rev::shader::SetFloat(program, u.reveal_pixel_size, reveal.pixel_size);
+    rev::shader::SetVec2(program, u.reveal_origin, reveal.origin[0], reveal.origin[1]);
+    rev::shader::SetFloat(program, u.reveal_frequency, reveal.frequency);
+    rev::shader::SetFloat(program, u.reveal_edge_width, reveal.edge_width);
+    rev::shader::SetVec4(program, u.reveal_edge_color, reveal.edge_color[0], reveal.edge_color[1], reveal.edge_color[2], reveal.edge_color[3]);
+    rev::shader::SetFloat(program, u.reveal_edge_intensity, reveal.edge_intensity * (reveal.edge_glow ? 1.5f : 1.0f));
+    rev::shader::SetVec3(program, u.reveal_target_color, reveal.target_color[0], reveal.target_color[1], reveal.target_color[2]);
+    rev::shader::SetFloat(program, u.reveal_color_tolerance, reveal.color_tolerance);
+    rev::shader::SetInt(program, u.reveal_rgb_channel, reveal.rgb_channel);
+    if (glActiveTexture && mask_texture != 0) {
+        glActiveTexture(0x84C1u); glBindTexture(GL_TEXTURE_2D, mask_texture);
+        rev::shader::SetInt(program, u.reveal_mask, 1);
+        glActiveTexture(GL_TEXTURE0);
+    }
 }
 
 static bool DrawGlyphRun(rev::shader::Program* program, const TextGlyphAtlas* atlas,
@@ -2120,7 +2295,8 @@ static bool DrawGlyphRun(rev::shader::Program* program, const TextGlyphAtlas* at
                          float jitter_amp, float jitter_freq, float time, float rotation,
                          bool horizontal_scroll, int alignment,
                          const rev::runtime::TextAnimationConfig* animation = nullptr,
-                         float animation_time = 0.0f) {
+                         float animation_time = 0.0f,
+                         const rev::runtime::TextColorAnimation* color_animation = nullptr) {
     if (!program || !atlas || atlas->texture_id == 0 || !text) return false;
     const SpriteUniformCache uniforms = GetSpriteUniformCache(program);
     int u_pos = uniforms.position;
@@ -2128,12 +2304,20 @@ static bool DrawGlyphRun(rev::shader::Program* program, const TextGlyphAtlas* at
     int u_tex = uniforms.texture;
     int u_opa = uniforms.opacity;
     int u_col = uniforms.color;
+    int u_vertical_color = rev::shader::GetUniformLocation(program, "u_text_color_vertical");
+    int u_color_samples[9] = {};
+    for (int i = 0; i < 9; ++i) {
+        char name[40] = {};
+        sprintf_s(name, "u_text_color_samples[%d]", i);
+        u_color_samples[i] = rev::shader::GetUniformLocation(program, name);
+    }
     int u_uv = uniforms.uv_rect;
     int u_rot = uniforms.rotation;
     int u_flip_v = rev::shader::GetUniformLocation(program, "u_flip_v");
     if (u_tex >= 0) rev::shader::SetInt(program, u_tex, 0);
     if (u_opa >= 0) rev::shader::SetFloat(program, u_opa, opacity);
     if (u_col >= 0) rev::shader::SetVec3(program, u_col, r, g, b);
+    if (u_vertical_color >= 0) rev::shader::SetInt(program, u_vertical_color, 0);
     if (u_rot >= 0) rev::shader::SetFloat(program, u_rot, rotation);
     if (u_flip_v >= 0) rev::shader::SetFloat(program, u_flip_v, 1.0f);
     if (glActiveTexture) glActiveTexture(GL_TEXTURE0);
@@ -2245,6 +2429,28 @@ static bool DrawGlyphRun(rev::shader::Program* program, const TextGlyphAtlas* at
             ++glyph_index;
             continue;
         }
+        if (color_animation && color_animation->enabled && u_col >= 0) {
+            float spatial_position = character_count > 1 ?
+                (float)current_character_index / (float)(character_count - 1) : 0.0f;
+            const rev::runtime::ColorRGB base = {r, g, b};
+            const bool vertical_color = color_animation->spatial_direction >= 2;
+            if (vertical_color) spatial_position = (float)line_index / (float)line_count;
+            const rev::runtime::ColorRGB animated = rev::runtime::EvaluateTextAnimatedColor(
+                color_animation, base, animation_time, spatial_position);
+            rev::shader::SetVec3(program, u_col, animated.r, animated.g, animated.b);
+            if (vertical_color) {
+                for (int i = 0; i < 9; ++i) {
+                    const float line_position = ((float)line_index + (float)i / 8.0f) /
+                                                (float)line_count;
+                    const rev::runtime::ColorRGB sample = rev::runtime::EvaluateTextAnimatedColor(
+                        color_animation, base, animation_time, line_position);
+                    if (u_color_samples[i] >= 0)
+                        rev::shader::SetVec3(program, u_color_samples[i], sample.r, sample.g, sample.b);
+                }
+            }
+            if (u_vertical_color >= 0)
+                rev::shader::SetInt(program, u_vertical_color, vertical_color ? 1 : 0);
+        }
         if (u_pos >= 0) rev::shader::SetVec2(program, u_pos, glyph_x * 2.0f - 1.0f, -((glyph_y * 2.0f) - 1.0f));
         if (u_sz >= 0) rev::shader::SetVec2(program, u_sz, w, h);
         if (u_uv >= 0) rev::shader::SetVec4(program, u_uv, glyph->u0, glyph->v0, glyph->u1, glyph->v1);
@@ -2253,6 +2459,7 @@ static bool DrawGlyphRun(rev::shader::Program* program, const TextGlyphAtlas* at
         ++glyph_index;
         drew_glyph = true;
     }
+    if (u_vertical_color >= 0) rev::shader::SetInt(program, u_vertical_color, 0);
     return drew_glyph;
 }
 
@@ -2311,6 +2518,13 @@ static void DrawShaderText(rev::shader::Program* program, const ShaderTextCue& c
         if (cue.text[i] == '\n') continue;
         const float center = cursor + glyph_width * 0.5f;
         if (center + glyph_width * 0.5f < 0.0f || center - glyph_width * 0.5f > viewport_width) continue;
+        if (cue.color_animation.enabled) {
+            const float spatial_position = length > 1 ? (float)i / (float)(length - 1) : 0.0f;
+            const rev::runtime::ColorRGB base = {color_r, color_g, color_b};
+            const rev::runtime::ColorRGB animated = rev::runtime::EvaluateTextAnimatedColor(
+                &cue.color_animation, base, local, spatial_position);
+            rev::shader::SetVec4(program, u_color, animated.r, animated.g, animated.b, alpha);
+        }
         unsigned int packed = 0, last = 0;
         rev::runtime::GetShaderTextGlyph((unsigned char)cue.text[i], &packed, &last);
         for (int row = 0; row < 6; ++row)
@@ -2326,13 +2540,93 @@ static void DrawShaderText(rev::shader::Program* program, const ShaderTextCue& c
 const char* sprite_fragment_shader = R"(
 #version 330 core
 in vec2 uv;
+in vec2 local_uv;
 out vec4 fragColor;
 uniform sampler2D u_texture;
 uniform float u_opacity;
 uniform vec3 u_color_tint;
+uniform vec3 u_text_color_samples[9];
+uniform int u_text_color_vertical;
+uniform int u_reveal_enabled;
+uniform int u_reveal_type;
+uniform float u_reveal_progress;
+uniform int u_reveal_invert;
+uniform float u_reveal_angle;
+uniform float u_reveal_softness;
+uniform float u_reveal_scale;
+uniform float u_reveal_density;
+uniform float u_reveal_seed;
+uniform float u_reveal_pixel_size;
+uniform vec2 u_reveal_origin;
+uniform float u_reveal_frequency;
+uniform float u_reveal_edge_width;
+uniform vec4 u_reveal_edge_color;
+uniform float u_reveal_edge_intensity;
+uniform vec3 u_reveal_target_color;
+uniform float u_reveal_color_tolerance;
+uniform int u_reveal_rgb_channel;
+uniform sampler2D u_reveal_mask;
+float revealHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7)) + u_reveal_seed * 17.0) * 43758.5453);
+}
+float revealThreshold(vec2 p, vec4 source) {
+    float a = radians(u_reveal_angle);
+    vec2 q = p - 0.5;
+    vec2 r = vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)) + 0.5;
+    if (u_reveal_type == 1) return clamp(r.x, 0.0, 1.0);
+    if (u_reveal_type == 2) return floor(clamp(r.y, 0.0, 0.999999) * max(u_reveal_density, 1.0)) / max(u_reveal_density - 1.0, 1.0);
+    if (u_reveal_type == 3) return revealHash(floor(p * max(u_reveal_density, 1.0)));
+    if (u_reveal_type == 4) return dot(source.rgb, vec3(0.2126, 0.7152, 0.0722));
+    if (u_reveal_type == 5) return revealHash(floor(p * max(u_reveal_scale, 1.0)));
+    if (u_reveal_type == 6) return texture(u_reveal_mask, p).r;
+    if (u_reveal_type == 7) return fract(r.x * max(u_reveal_density, 1.0));
+    if (u_reveal_type == 8) return clamp(length(p - u_reveal_origin) * 1.41421356, 0.0, 1.0);
+    if (u_reveal_type == 9) return fract(atan(p.y-u_reveal_origin.y, p.x-u_reveal_origin.x)/6.2831853 + 1.0);
+    if (u_reveal_type == 10) { vec2 cell=floor(p*max(u_reveal_density,1.0)); return revealHash(cell); }
+    if (u_reveal_type == 11) { vec2 cell=floor(p*max(u_reveal_density,2.0)); return mod(cell.x+cell.y,2.0); }
+    if (u_reveal_type == 12) return revealHash(floor(p*max(u_reveal_scale,1.0)));
+    float hi=max(source.r,max(source.g,source.b)), lo=min(source.r,min(source.g,source.b));
+    float chroma=hi-lo; float hue=0.0;
+    if (chroma>0.00001) { if (hi==source.r) hue=mod((source.g-source.b)/chroma,6.0); else if (hi==source.g) hue=(source.b-source.r)/chroma+2.0; else hue=(source.r-source.g)/chroma+4.0; hue=fract(hue/6.0); }
+    if (u_reveal_type == 13) return hue;
+    if (u_reveal_type == 14) return hi<=0.00001 ? 0.0 : chroma/hi;
+    if (u_reveal_type == 15) return u_reveal_rgb_channel==0 ? source.r : (u_reveal_rgb_channel==1 ? source.g : source.b);
+    if (u_reveal_type == 16) return clamp(length(source.rgb-u_reveal_target_color)/max(u_reveal_color_tolerance,0.0001),0.0,1.0);
+    if (u_reveal_type == 17) return source.a;
+    if (u_reveal_type == 18 || u_reveal_type == 20 || u_reveal_type == 21 || u_reveal_type == 27 || u_reveal_type == 28) {
+        vec2 n=p*max(u_reveal_frequency,1.0); float f=0.0;
+        f+=revealHash(floor(n))*.5333; n=n*2.03+17.1; f+=revealHash(floor(n))*.2667;
+        n=n*2.01+11.7; f+=revealHash(floor(n))*.1333; n=n*2.04+7.3; f+=revealHash(floor(n))*.0667;
+        return u_reveal_type==20 ? smoothstep(0.2,0.8,f) : f;
+    }
+    if (u_reveal_type == 19) { vec2 g=fract(p*max(u_reveal_scale,1.0)); vec2 c=floor(p*max(u_reveal_scale,1.0)); float d=1.0; d=min(d,length(g-vec2(revealHash(c),revealHash(c+9.1)))); d=min(d,length(g-vec2(revealHash(c+vec2(1,0)),revealHash(c+vec2(1,9.1))))); d=min(d,length(g-vec2(revealHash(c+vec2(0,1)),revealHash(c+vec2(0,10.1))))); return clamp(d*1.5,0.0,1.0); }
+    if (u_reveal_type == 22) return clamp(r.x + sin(r.y*max(u_reveal_frequency,1.0)*6.2831853)*0.15,0.0,1.0);
+    if (u_reveal_type == 23) { vec2 d=p-u_reveal_origin; return fract(length(d)*max(u_reveal_frequency,1.0)+atan(d.y,d.x)/6.2831853); }
+    if (u_reveal_type == 24) return fract(length(p-u_reveal_origin)*max(u_reveal_frequency,1.0));
+    if (u_reveal_type == 25) { float band=floor(p.y*max(u_reveal_density,1.0)); return revealHash(vec2(floor((p.x+revealHash(vec2(band))*0.2)*max(u_reveal_scale,1.0)),band)); }
+    if (u_reveal_type == 26) { vec2 q=mod(floor(p*vec2(1920.0,1080.0)),4.0); return (mod(q.x+q.y*2.0,4.0)+mod(q.y+q.x*2.0,4.0)*4.0)/15.0; }
+    return 0.0;
+}
 void main() {
     vec4 texColor = texture(u_texture, uv);
-    fragColor = vec4(texColor.rgb * u_color_tint, texColor.a * u_opacity);
+    float visibility = 1.0;
+    float threshold = 0.0;
+    if (u_reveal_enabled != 0) {
+        threshold = revealThreshold(uv, texColor);
+        float progress = u_reveal_invert != 0 ? 1.0 - u_reveal_progress : u_reveal_progress;
+        if (progress <= 0.0) visibility = 0.0;
+        else if (progress >= 1.0) visibility = 1.0;
+        else visibility = 1.0 - smoothstep(progress - max(u_reveal_softness, 0.00001), progress + max(u_reveal_softness, 0.00001), threshold);
+    }
+    float edge=(u_reveal_enabled!=0 && u_reveal_progress>0.0 && u_reveal_progress<1.0 && u_reveal_edge_width>0.0) ? 1.0-smoothstep(u_reveal_edge_width,u_reveal_edge_width+max(u_reveal_softness,0.00001),abs(threshold-(u_reveal_invert!=0?1.0-u_reveal_progress:u_reveal_progress))) : 0.0;
+    float sample_position = clamp(local_uv.y, 0.0, 1.0) * 8.0;
+    int sample_index = min(int(sample_position), 7);
+    vec3 text_tint = u_text_color_vertical != 0
+        ? mix(u_text_color_samples[sample_index], u_text_color_samples[sample_index + 1],
+              sample_position - float(sample_index))
+        : u_color_tint;
+    vec3 rgb=mix(texColor.rgb*text_tint,u_reveal_edge_color.rgb,clamp(edge*u_reveal_edge_intensity,0.0,1.0));
+    fragColor=vec4(rgb,texColor.a*u_opacity*max(visibility,edge*u_reveal_edge_color.a));
 }
 )";
 // Mesh (3D Phong) shaders
@@ -2367,8 +2661,13 @@ void main() {
 }
 )";
 
-const char* mesh_fragment_shader_src = R"(
-#version 330 core
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+#define HIMYM_MESH_DETAIL_GLSL "#define HIMYM_HIGH_DETAIL_RENDER 1\n"
+#else
+#define HIMYM_MESH_DETAIL_GLSL ""
+#endif
+const char* mesh_fragment_shader_src =
+"#version 330 core\n" HIMYM_MESH_DETAIL_GLSL R"(
 in vec3 v_frag_pos;
 in vec3 v_normal;
 in vec2 v_uv;
@@ -2415,6 +2714,31 @@ uniform float u_noise_detail;
 uniform float u_noise_roughness;
 uniform float u_noise_distortion;
 uniform float u_noise_strength;
+uniform sampler2D u_environment_map;
+uniform int u_environment_enabled;
+uniform float u_environment_intensity;
+uniform float u_environment_rotation;
+uniform float u_environment_max_lod;
+vec3 sample_environment(vec3 direction) {
+    direction = normalize(direction);
+    float longitude = atan(direction.z, direction.x) + u_environment_rotation;
+    vec2 uv = vec2(fract(longitude / 6.28318530718 + 0.5), acos(clamp(direction.y,-1.0,1.0)) / 3.14159265359);
+    return texture(u_environment_map, uv).rgb * u_environment_intensity;
+}
+vec3 sample_environment_lod(vec3 direction,float lod) {
+    direction=normalize(direction);
+    float longitude=atan(direction.z,direction.x)+u_environment_rotation;
+    vec2 uv=vec2(fract(longitude/6.28318530718+0.5),acos(clamp(direction.y,-1.0,1.0))/3.14159265359);
+    return textureLod(u_environment_map,uv,clamp(lod,0.0,u_environment_max_lod)).rgb*u_environment_intensity;
+}
+vec3 environment_brdf(vec3 specular_color,float roughness,float no_v) {
+    vec4 c0=vec4(-1.0,-0.0275,-0.572,0.022);
+    vec4 c1=vec4(1.0,0.0425,1.04,-0.04);
+    vec4 r=roughness*c0+c1;
+    float a004=min(r.x*r.x,exp2(-9.28*no_v))*r.x+r.y;
+    vec2 ab=vec2(-1.04,1.04)*a004+r.zw;
+    return specular_color*ab.x+ab.y;
+}
 float hash31(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -2447,9 +2771,15 @@ float shadow_visibility(vec3 normal, vec3 light_dir) {
     float bias = max(0.0015 * (1.0 - dot(normal, light_dir)), 0.0003);
     vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
     float visible = 0.0;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    for (int x=-2;x<=2;++x) for(int y=-2;y<=2;++y)
+        visible += p.z - bias <= texture(u_shadow_map, p.xy + vec2(x,y)*texel).r ? 1.0 : 0.0;
+    return visible / 25.0;
+#else
     for (int x=-1;x<=1;++x) for(int y=-1;y<=1;++y)
         visible += p.z - bias <= texture(u_shadow_map, p.xy + vec2(x,y)*texel).r ? 1.0 : 0.0;
     return visible / 9.0;
+#endif
 }
 void main() {
     vec3  base = u_color.rgb;
@@ -2501,10 +2831,28 @@ void main() {
     float visibility  = shadow_visibility(norm, ldir);
     float occlusion = u_has_occlusion_texture != 0
         ? mix(1.0, texture(u_occlusion_texture, v_uv).r, u_occlusion_strength) : 1.0;
-    vec3  result      = base*0.15*occlusion+(diffuse+spec)*ndotl*visibility*u_light_color*light_weight+emissive;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    float sky_weight = norm.y * 0.5 + 0.5;
+    vec3 environment_diffuse = mix(vec3(0.025,0.020,0.018), vec3(0.22,0.30,0.42), sky_weight);
+    vec3 reflected = reflect(-vdir, norm);
+    float reflection_sky = reflected.y * 0.5 + 0.5;
+    vec3 environment_specular = mix(vec3(0.035,0.028,0.024), vec3(0.30,0.40,0.58), reflection_sky);
+    if (u_environment_enabled != 0) {
+        environment_diffuse = sample_environment_lod(norm,u_environment_max_lod);
+        environment_specular = sample_environment_lod(reflected,material_roughness*u_environment_max_lod);
+    }
+    vec3 environment_fresnel = f0 + (max(vec3(1.0-material_roughness),f0)-f0)*pow(1.0-ndotv,5.0);
+    vec3 environment_specular_brdf=environment_brdf(environment_fresnel,material_roughness,ndotv);
+    vec3 environment = ((1.0-environment_fresnel)*(1.0-material_metallic)*base*environment_diffuse
+        + environment_specular_brdf*environment_specular)*occlusion;
+    vec3 result = environment+(diffuse+spec)*ndotl*visibility*u_light_color*light_weight+emissive;
+#else
+    vec3 result = base*0.15*occlusion+(diffuse+spec)*ndotl*visibility*u_light_color*light_weight+emissive;
+#endif
     fragColor = vec4(pow(max(result,vec3(0.0)),vec3(1.0/2.2)),alpha);
 }
 )";
+#undef HIMYM_MESH_DETAIL_GLSL
 
 static uint32_t LoadGltfMaterialTexture(const char* path, bool, void*) {
     rev::runtime::ImageTexture texture{};
@@ -2832,9 +3180,17 @@ static void ExtractCsvItemByIndex(const char* csv, int index, char* out, size_t 
 
 int main(int argc, char* argv[]) {
     bool screen_saver_mode = false;
+    float validation_start_time = 0.0f;
+    int validation_width = 0, validation_height = 0;
     for (int i = 1; i < argc; ++i) {
         if (_stricmp(argv[i], "/s") == 0 || _stricmp(argv[i], "-s") == 0) {
             screen_saver_mode = true;
+        } else if (sscanf_s(argv[i], "--start-time=%f", &validation_start_time) == 1) {
+            if (validation_start_time < 0.0f) validation_start_time = 0.0f;
+        } else if (sscanf_s(argv[i], "--width=%d", &validation_width) == 1) {
+            if (validation_width < 64) validation_width = 64;
+        } else if (sscanf_s(argv[i], "--height=%d", &validation_height) == 1) {
+            if (validation_height < 64) validation_height = 64;
         }
     }
     // Pick runtime CWD from the executable location so both layouts work:
@@ -3069,11 +3425,12 @@ int main(int argc, char* argv[]) {
     
     // Load image cues (multi-cue support)
     const int kMaxImageCues = HIMYM_USE_IMAGE ? 32 : 0;
-    ImageCue image_cues[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
-    ImageTexture image_texes[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
-    bool image_loaded[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
-    int image_frame_counts[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
-    char image_runtime_paths[HIMYM_USE_IMAGE ? kMaxImageCues : 1][512] = {};
+    static ImageCue image_cues[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
+    static ImageTexture image_texes[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
+    static ImageTexture reveal_mask_texes[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
+    static bool image_loaded[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
+    static int image_frame_counts[HIMYM_USE_IMAGE ? kMaxImageCues : 1] = {};
+    static char image_runtime_paths[HIMYM_USE_IMAGE ? kMaxImageCues : 1][512] = {};
 #if HIMYM_USE_IMAGE
     int image_cue_count = LoadAllImageCues(cues_path, image_cues, kMaxImageCues);
 #else
@@ -3091,7 +3448,8 @@ int main(int argc, char* argv[]) {
     }
 
     const int kMaxAnimatedSpriteCues = HIMYM_USE_ANIMATED_SPRITE ? 32 : 0;
-    AnimatedSpriteCue animated_sprite_cues[HIMYM_USE_ANIMATED_SPRITE ? kMaxAnimatedSpriteCues : 1] = {};
+    static AnimatedSpriteCue animated_sprite_cues[HIMYM_USE_ANIMATED_SPRITE ? kMaxAnimatedSpriteCues : 1] = {};
+    static ImageTexture animated_reveal_mask_texes[HIMYM_USE_ANIMATED_SPRITE ? kMaxAnimatedSpriteCues : 1] = {};
 #if HIMYM_USE_ANIMATED_SPRITE
     const int animated_sprite_cue_count = LoadAllAnimatedSpriteCues(cues_path, animated_sprite_cues, kMaxAnimatedSpriteCues);
 #else
@@ -3102,7 +3460,8 @@ int main(int argc, char* argv[]) {
 
     const int kMaxPixelCues = 32;
 #if HIMYM_USE_PIXEL
-    PixelCue pixel_cues[kMaxPixelCues] = {};
+    static PixelCue pixel_cues[kMaxPixelCues] = {};
+    static ImageTexture pixel_reveal_mask_texes[kMaxPixelCues] = {};
     PixelAnimation* pixel_animations[kMaxPixelCues] = {};
     int pixel_cue_count = LoadAllPixelCues(cues_path, pixel_cues, kMaxPixelCues);
     LOGV("Pixel cues loaded: %d\n", pixel_cue_count);
@@ -3297,6 +3656,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     const int window_divisor = config.fullscreen ? 1 : playback_settings.runtime_window_divisor;
     config.width = 1920 / window_divisor;
     config.height = 1080 / window_divisor;
+    if (!config.fullscreen && validation_width > 0) config.width = validation_width;
+    if (!config.fullscreen && validation_height > 0) config.height = validation_height;
     config.borderless = !config.fullscreen;
     config.title = playback_settings.runtime_title;
     
@@ -3378,6 +3739,16 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     unsigned int history_texture = 0;
     unsigned int layer_fbo = 0;
     unsigned int layer_texture = 0;
+    unsigned int layer_depth = 0;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    const int scene_color_internal_format = 0x881A; // GL_RGBA16F
+    const int history_color_internal_format = 0x881B; // GL_RGB16F
+    const unsigned int scene_color_type = GL_FLOAT;
+#else
+    const int scene_color_internal_format = GL_RGBA;
+    const int history_color_internal_format = GL_RGB;
+    const unsigned int scene_color_type = GL_UNSIGNED_BYTE;
+#endif
     bool scene_fbo_ready = glGenFramebuffers_rt && glBindFramebuffer_rt && glFramebufferTexture2D_rt &&
                            glGenRenderbuffers_rt && glBindRenderbuffer_rt && glRenderbufferStorage_rt &&
                            glFramebufferRenderbuffer_rt && glCheckFramebufferStatus_rt;
@@ -3386,7 +3757,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindFramebuffer_rt(0x8D40, scene_fbo);
         glGenTextures(1, &scene_texture);
         glBindTexture(GL_TEXTURE_2D, scene_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, config.width, config.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, scene_color_internal_format, config.width, config.height, 0, GL_RGBA, scene_color_type, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, scene_texture, 0);
@@ -3409,7 +3780,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindFramebuffer_rt(0x8D40, post_fbo);
         glGenTextures(1, &post_texture);
         glBindTexture(GL_TEXTURE_2D, post_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, config.width, config.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, scene_color_internal_format, config.width, config.height, 0, GL_RGBA, scene_color_type, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, post_texture, 0);
@@ -3419,7 +3790,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindFramebuffer_rt(0x8D40, history_fbo);
         glGenTextures(1, &history_texture);
         glBindTexture(GL_TEXTURE_2D, history_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, config.width, config.height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, history_color_internal_format, config.width, config.height, 0, GL_RGB, scene_color_type, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, history_texture, 0);
@@ -3428,10 +3799,14 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glBindFramebuffer_rt(0x8D40, layer_fbo);
         glGenTextures(1, &layer_texture);
         glBindTexture(GL_TEXTURE_2D, layer_texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, config.width, config.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, scene_color_internal_format, config.width, config.height, 0, GL_RGBA, scene_color_type, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glFramebufferTexture2D_rt(0x8D40, 0x8CE0, GL_TEXTURE_2D, layer_texture, 0);
+        glGenRenderbuffers_rt(1, &layer_depth);
+        glBindRenderbuffer_rt(0x8D41, layer_depth);
+        glRenderbufferStorage_rt(0x8D41, 0x81A5, config.width, config.height);
+        glFramebufferRenderbuffer_rt(0x8D40, 0x8D00, 0x8D41, layer_depth);
         post_ready = post_ready && glCheckFramebufferStatus_rt(0x8D40) == 0x8CD5;
         if (post_ready) {
             glBindFramebuffer_rt(0x8D40, history_fbo);
@@ -3442,12 +3817,43 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
             if (post_texture) glDeleteTextures(1, &post_texture);
             if (history_texture) glDeleteTextures(1, &history_texture);
             if (layer_texture) glDeleteTextures(1, &layer_texture);
+            if (layer_depth && glDeleteRenderbuffers_rt) glDeleteRenderbuffers_rt(1, &layer_depth);
             if (post_fbo && glDeleteFramebuffers_rt) glDeleteFramebuffers_rt(1, &post_fbo);
             if (history_fbo && glDeleteFramebuffers_rt) glDeleteFramebuffers_rt(1, &history_fbo);
             if (layer_fbo && glDeleteFramebuffers_rt) glDeleteFramebuffers_rt(1, &layer_fbo);
             post_fbo = post_texture = history_fbo = history_texture = layer_fbo = layer_texture = 0;
+            layer_depth = 0;
         }
     }
+
+    for (int i = 0; i < animated_sprite_cue_count; ++i) {
+        const rev::runtime::RevealEffect& reveal = animated_sprite_cues[i].asset_fx.reveal;
+        if (!reveal.enabled || reveal.type != rev::runtime::RevealEffectMaskTexture || !reveal.mask_asset_key[0]) continue;
+#ifdef HIMYM_PACKED_ASSETS
+        const rev::pack::PackedAsset* mask_pa = rev::pack::GetPackedAsset(
+            reveal.mask_asset_key, kPackedAssets, kPackedAssetCount);
+        if (mask_pa) LoadImageTextureFromMemory(mask_pa->data, mask_pa->size, &animated_reveal_mask_texes[i]);
+#else
+        char mask_path[512] = {};
+        ResolveRuntimeAssetPath(reveal.mask_asset_path, cues_path, mask_path, sizeof(mask_path));
+        LoadImageTexture(mask_path, &animated_reveal_mask_texes[i]);
+#endif
+    }
+#if HIMYM_USE_PIXEL
+    for (int i = 0; i < pixel_cue_count; ++i) {
+        const rev::runtime::RevealEffect& reveal = pixel_cues[i].asset_fx.reveal;
+        if (!reveal.enabled || reveal.type != rev::runtime::RevealEffectMaskTexture || !reveal.mask_asset_key[0]) continue;
+#ifdef HIMYM_PACKED_ASSETS
+        const rev::pack::PackedAsset* mask_pa = rev::pack::GetPackedAsset(
+            reveal.mask_asset_key, kPackedAssets, kPackedAssetCount);
+        if (mask_pa) LoadImageTextureFromMemory(mask_pa->data, mask_pa->size, &pixel_reveal_mask_texes[i]);
+#else
+        char mask_path[512] = {};
+        ResolveRuntimeAssetPath(reveal.mask_asset_path, cues_path, mask_path, sizeof(mask_path));
+        LoadImageTexture(mask_path, &pixel_reveal_mask_texes[i]);
+#endif
+    }
+#endif
     
     // Shader cue rendering now supports multiple active layers; compile on demand per shader id.
     const int num_shaders = GetRuntimeShaderCount();
@@ -3755,7 +4161,9 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
     auto render_shader_pipeline = [&](int pipeline_index, float pipeline_time,
                                       float pipeline_dt, int pipeline_frame,
-                                      bool blend_layer, int blend_mode, float opacity) -> bool {
+                                      bool blend_layer, int blend_mode, float opacity,
+                                      const rev::runtime::AssetFxConfig* asset_fx,
+                                      float asset_fx_time) -> bool {
         if (pipeline_index < 0 || pipeline_index >= shader_pipeline_count || !sprite_shader) return false;
         RuntimePipelineState& state = runtime_pipelines[pipeline_index];
         if (!state.valid) return false;
@@ -3832,6 +4240,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, image.textures[image.front]);
         rev::shader::SetInt(sprite_shader, uniforms.texture, 0);
+        if (asset_fx) ApplySpriteAssetFx(sprite_shader, *asset_fx, curves, curve_count, asset_fx_time);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         // Restore the shared sprite shader's atlas/image convention after
         // sampling the pipeline render target with inverted V coordinates.
@@ -3851,6 +4260,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     // Compile mesh shader
 #if HIMYM_USE_MESH
     rev::shader::Program* mesh_shader = nullptr;
+    rev::shader::Program* environment_background_shader = nullptr;
+    unsigned int environment_texture = 0;
     rev::mesh::ShadowMap mesh_shadow = {};
     rev::mesh::Mesh* mesh_objs[kMaxMeshCues] = {};
     if (has_mesh) {
@@ -3859,6 +4270,45 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
             printf("ERROR: Mesh shader failed to compile\n");
         } else {
             LOGV("Mesh shader OK\n");
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+            rev::runtime::HdrImage environment_image = {};
+            bool environment_loaded = false;
+            if (playback_settings.environment.enabled) {
+#ifdef HIMYM_PACKED_ASSETS
+                const rev::pack::PackedAsset* environment_asset = rev::pack::GetPackedAsset(
+                    playback_settings.environment.asset_key, kPackedAssets, kPackedAssetCount);
+                if (environment_asset) environment_loaded = rev::runtime::DecodeRadianceHdr(
+                    environment_asset->data, environment_asset->size, &environment_image);
+#else
+                environment_loaded = rev::runtime::LoadRadianceHdr(
+                    playback_settings.environment.asset_path, &environment_image);
+#endif
+            }
+            if (environment_loaded) {
+                glGenTextures(1, &environment_texture);
+                glActiveTexture(0x84C6); // GL_TEXTURE6
+                glBindTexture(GL_TEXTURE_2D, environment_texture);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703); // GL_LINEAR_MIPMAP_LINEAR
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, 0x881B, environment_image.width, environment_image.height,
+                             0, GL_RGB, GL_FLOAT, environment_image.pixels);
+                typedef void (APIENTRY *GenerateMipmapProc)(unsigned int);
+                auto generate_mipmap = (GenerateMipmapProc)rev::platform::GetProcAddress("glGenerateMipmap");
+                if (generate_mipmap) generate_mipmap(GL_TEXTURE_2D);
+            }
+            rev::runtime::FreeHdrImage(&environment_image);
+            rev::shader::Use(mesh_shader);
+            rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_environment_map"), 6);
+            rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_environment_enabled"), environment_texture ? 1 : 0);
+            rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_environment_intensity"), playback_settings.environment.intensity);
+            rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_environment_rotation"), playback_settings.environment.rotation_degrees * 0.01745329252f);
+            rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_environment_max_lod"), environment_texture ? 10.0f : 0.0f);
+            if (playback_settings.environment.background_visible) {
+                environment_background_shader = rev::shader::CompileFromSource(vertex_shader, environment_background_fragment_shader);
+            }
+#endif
         }
 
         for (int mi = 0; mi < mesh_cue_count; ++mi) {
@@ -4167,6 +4617,18 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
             printf("FAILED to load image [%d]: %s\n", ii, image_path);
         }
 #endif
+        if (image_cue.asset_fx.reveal.enabled && image_cue.asset_fx.reveal.type == rev::runtime::RevealEffectMaskTexture &&
+            image_cue.asset_fx.reveal.mask_asset_key[0]) {
+#ifdef HIMYM_PACKED_ASSETS
+            const rev::pack::PackedAsset* mask_pa = rev::pack::GetPackedAsset(
+                image_cue.asset_fx.reveal.mask_asset_key, kPackedAssets, kPackedAssetCount);
+            if (mask_pa) LoadImageTextureFromMemory(mask_pa->data, mask_pa->size, &reveal_mask_texes[ii]);
+#else
+            char mask_path[512] = {};
+            ResolveRuntimeAssetPath(image_cue.asset_fx.reveal.mask_asset_path, cues_path, mask_path, sizeof(mask_path));
+            LoadImageTexture(mask_path, &reveal_mask_texes[ii]);
+#endif
+        }
     }
     
     // Prepare text textures for all text cues
@@ -4571,12 +5033,11 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     if (loc_vpos >= 0) rev::shader::SetVec3(mesh_shader, loc_vpos, camera_eye[0], camera_eye[1], camera_eye[2]);
 
                     Mat4Model(model_mat, mesh_cue.pos, mesh_cue.rot, mesh_cue.scale);
-                    float light_direction[3] = {0.0f, -1.0f, 0.0f};
-                    const bool directional_light = mesh_cue.use_imported_light &&
-                        mesh_obj->has_imported_light && mesh_obj->imported_light_type == 1;
-                    const bool spot_light = mesh_cue.use_imported_light &&
-                        mesh_obj->has_imported_light && mesh_obj->imported_light_type == 3;
-                    if (directional_light || spot_light) {
+                    float light_direction[3] = {-0.45f, -1.0f, -0.35f};
+                    const bool imported_light = mesh_cue.use_imported_light && mesh_obj->has_imported_light;
+                    const bool directional_light = !imported_light || mesh_obj->imported_light_type == 1;
+                    const bool spot_light = imported_light && mesh_obj->imported_light_type == 3;
+                    if (imported_light && (directional_light || spot_light)) {
                         memcpy(light_direction, mesh_obj->imported_light_direction, sizeof(light_direction));
                         if (node_delta_mats && mesh_obj->imported_light_node_index >= 0 &&
                             mesh_obj->imported_light_node_index < (int)mesh_obj->imported_node_count) {
@@ -4586,15 +5047,15 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                             light_direction[1]=d[1]*x+d[5]*y+d[9]*z;
                             light_direction[2]=d[2]*x+d[6]*y+d[10]*z;
                         }
-                        if (directional_light) {
-                            rev::mesh::RenderDirectionalShadow(&mesh_shadow, mesh_obj, model_mat, light_direction);
-                            rev::shader::Use(mesh_shader);
-                        }
+                    }
+                    if (directional_light) {
+                        rev::mesh::RenderDirectionalShadow(&mesh_shadow, mesh_obj, model_mat, light_direction);
+                        rev::shader::Use(mesh_shader);
                     }
                     rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_directional"), directional_light ? 1 : 0);
                     rev::shader::SetVec3(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_color"), mesh_obj->imported_light_color[0], mesh_obj->imported_light_color[1], mesh_obj->imported_light_color[2]);
-                    rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_intensity"), mesh_cue.use_imported_light ? mesh_obj->imported_light_intensity : 1.0f);
-                    rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_type"), mesh_cue.use_imported_light ? mesh_obj->imported_light_type : 2);
+                    rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_intensity"), imported_light ? mesh_obj->imported_light_intensity : 1.0f);
+                    rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_type"), imported_light ? mesh_obj->imported_light_type : 1);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_range"), mesh_obj->imported_light_range);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_spot_inner"), mesh_obj->imported_light_inner_cone);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_spot_outer"), mesh_obj->imported_light_outer_cone);
@@ -4775,7 +5236,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 #endif
 
     // Main loop
-    double start_time = rev::platform::GetTime();
+    double start_time = rev::platform::GetTime() - validation_start_time;
     double prev_time = start_time;
     int debug_frame = 0;
     int shader_frame = 0;
@@ -5017,6 +5478,32 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
             glViewport(vx, vy, vw, vh);
         }
 
+        if (scene_fbo_ready && layer_fbo && layer_texture && sprite_shader && glBindFramebuffer_rt) {
+            for (int scene_index = 0; scene_index < scene_layer_post_effect_count; ++scene_index) {
+                const RuntimeSceneLayerPostEffects& scene_effects = scene_layer_post_effects[scene_index];
+                if (time < scene_effects.scene_start || time >= scene_effects.scene_end ||
+                    !scene_effects.asset_fx.reveal.enabled) continue;
+                glBindFramebuffer_rt(0x8D40, layer_fbo);
+                glViewport(0,0,config.width,config.height); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
+                glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
+                rev::shader::Use(sprite_shader);
+                const SpriteUniformCache u = GetSpriteUniformCache(sprite_shader);
+                rev::shader::SetVec2(sprite_shader,u.position,0,0); rev::shader::SetVec2(sprite_shader,u.size,1,1);
+                rev::shader::SetFloat(sprite_shader,u.rotation,0); rev::shader::SetFloat(sprite_shader,u.opacity,1);
+                rev::shader::SetVec3(sprite_shader,u.color,1,1,1); rev::shader::SetVec4(sprite_shader,u.uv_rect,0,0,1,1);
+                rev::shader::SetFloat(sprite_shader,rev::shader::GetUniformLocation(sprite_shader,"u_flip_v"),0);
+                ApplySpriteAssetFx(sprite_shader,scene_effects.asset_fx,curves,curve_count,time-scene_effects.scene_start);
+                glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,scene_texture); rev::shader::SetInt(sprite_shader,u.texture,0);
+                glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+                glBindFramebuffer_rt(0x8D40,scene_fbo); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                rev::shader::SetInt(sprite_shader,u.reveal_enabled,0); glBindTexture(GL_TEXTURE_2D,layer_texture);
+                glDrawArrays(GL_TRIANGLE_STRIP,0,4); glDisable(GL_BLEND);
+                rev::shader::SetFloat(sprite_shader,rev::shader::GetUniformLocation(sprite_shader,"u_flip_v"),1);
+                break;
+            }
+        }
+
         if (scene_fbo_ready && post_shader && glBindFramebuffer_rt) {
             glBindFramebuffer_rt(0x8D40, scene_fbo);
             glViewport(0, 0, config.width, config.height);
@@ -5036,6 +5523,18 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
         // Disable depth test for background shader (fullscreen quad at infinite depth)
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
+
+#if defined(HIMYM_HIGH_DETAIL_RENDER) && HIMYM_USE_MESH
+        if (environment_background_shader && environment_texture) {
+            rev::shader::Use(environment_background_shader);
+            rev::shader::SetFloat(environment_background_shader, rev::shader::GetUniformLocation(environment_background_shader,"u_warp"),0.0f);
+            rev::shader::SetInt(environment_background_shader, rev::shader::GetUniformLocation(environment_background_shader,"u_environment_map"),6);
+            rev::shader::SetFloat(environment_background_shader, rev::shader::GetUniformLocation(environment_background_shader,"u_environment_rotation"),playback_settings.environment.rotation_degrees*0.01745329252f);
+            rev::shader::SetFloat(environment_background_shader, rev::shader::GetUniformLocation(environment_background_shader,"u_environment_exposure"),playback_settings.environment.background_exposure);
+            glActiveTexture(0x84C6); glBindTexture(GL_TEXTURE_2D,environment_texture);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+#endif
 
         // Build active shader layer list (supports stacked shader compositing).
         struct ActiveShaderLayer {
@@ -5190,7 +5689,18 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                 // If the shader uses fade as alpha/intensity, fold layer opacity in there too.
                 anim_fade *= anim_opacity;
 
-                if (!blend_layer) {
+                const bool asset_fx_layer = cue.asset_fx.reveal.enabled &&
+                    cue.shader_pipeline_index < 0 && scene_fbo_ready && layer_fbo &&
+                    layer_texture && sprite_shader && glBindFramebuffer_rt;
+                if (asset_fx_layer) {
+                    glBindFramebuffer_rt(0x8D40, layer_fbo);
+                    glViewport(0, 0, config.width, config.height);
+                    glDisable(GL_BLEND);
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                }
+
+                if (asset_fx_layer || !blend_layer) {
                     glDisable(GL_BLEND);
                 } else {
                     glEnable(GL_BLEND);
@@ -5199,7 +5709,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                 if (cue.shader_pipeline_index >= 0 &&
                     render_shader_pipeline(cue.shader_pipeline_index, time, dt, shader_frame,
-                                           blend_layer, cue.blend_mode, composite_opacity)) {
+                                           blend_layer, cue.blend_mode, composite_opacity,
+                                           &cue.asset_fx, elapsed_time)) {
                     return;
                 }
 
@@ -5311,6 +5822,30 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 #endif
 
                 glDrawArrays(GL_TRIANGLES, 0, 3);
+                if (asset_fx_layer) {
+                    glBindFramebuffer_rt(0x8D40, scene_fbo);
+                    glViewport(0, 0, config.width, config.height);
+                    glEnable(GL_BLEND);
+                    ApplyShaderLayerBlendMode(cue.blend_mode, anim_opacity);
+                    rev::shader::Use(sprite_shader);
+                    const SpriteUniformCache uniforms = GetSpriteUniformCache(sprite_shader);
+                    rev::shader::SetVec2(sprite_shader, uniforms.position, 0.0f, 0.0f);
+                    rev::shader::SetVec2(sprite_shader, uniforms.size, 1.0f, 1.0f);
+                    rev::shader::SetFloat(sprite_shader, uniforms.rotation, 0.0f);
+                    rev::shader::SetFloat(sprite_shader, uniforms.opacity, 1.0f);
+                    rev::shader::SetVec3(sprite_shader, uniforms.color, 1.0f, 1.0f, 1.0f);
+                    rev::shader::SetVec4(sprite_shader, uniforms.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+                    rev::shader::SetFloat(sprite_shader,
+                        rev::shader::GetUniformLocation(sprite_shader, "u_flip_v"), 0.0f);
+                    ApplySpriteAssetFx(sprite_shader, cue.asset_fx, curves, curve_count, elapsed_time);
+                    if (glActiveTexture) glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, layer_texture);
+                    rev::shader::SetInt(sprite_shader, uniforms.texture, 0);
+                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                    rev::shader::SetFloat(sprite_shader,
+                        rev::shader::GetUniformLocation(sprite_shader, "u_flip_v"), 1.0f);
+                    rev::shader::SetInt(sprite_shader, uniforms.reveal_enabled, 0);
+                }
         };
         
         // --- Unified layered draw pass ---
@@ -5499,6 +6034,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                 if (sprite_tex >= 0) rev::shader::SetInt(sprite_shader, sprite_tex, 0);
                 if (sprite_opa >= 0) rev::shader::SetFloat(sprite_shader, sprite_opa, 1.0f);
                 if (sprite_rot >= 0) rev::shader::SetFloat(sprite_shader, sprite_rot, 0.0f);
+                rev::shader::SetInt(sprite_shader,
+                    rev::shader::GetUniformLocation(sprite_shader, "u_reveal_enabled"), 0);
                 rev::shader::SetFloat(sprite_shader, rev::shader::GetUniformLocation(sprite_shader, "u_flip_v"), 0.0f);
                 if (glActiveTexture) glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, post_texture);
@@ -5586,6 +6123,11 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
             for (int ei = 0; ei < ne; ei++) {
                 glDisable(GL_CULL_FACE);
+                if (sprite_shader) {
+                    const SpriteUniformCache reset_uniforms = GetSpriteUniformCache(sprite_shader);
+                    rev::shader::Use(sprite_shader);
+                    rev::shader::SetInt(sprite_shader, reset_uniforms.reveal_enabled, 0);
+                }
                 if (entries[ei].type == 8) {
                     glBindVertexArray(vao);
                     if (depth_on) glClear(GL_DEPTH_BUFFER_BIT);
@@ -5695,6 +6237,40 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                             image_cue.effect_type, image_cue.fade_in_start, image_cue.fade_in_end,
                             image_cue.fade_out_start, image_cue.fade_out_end, time));
                     if (u_col >= 0) rev::shader::SetVec3(sprite_shader, u_col, 1.0f, 1.0f, 1.0f);
+                    float reveal_progress = image_cue.asset_fx.reveal.progress;
+                    if (image_cue.asset_fx.reveal.curve_progress >= 0 && image_cue.asset_fx.reveal.curve_progress < curve_count) {
+                        const rev::curve::Curve& curve = curves[image_cue.asset_fx.reveal.curve_progress];
+                        reveal_progress = rev::curve::Evaluate(curve, curve.duration > 0.0f ? elapsed_time / curve.duration : 0.0f);
+                    }
+                    if (reveal_progress < 0.0f) reveal_progress = 0.0f;
+                    if (reveal_progress > 1.0f) reveal_progress = 1.0f;
+                    rev::shader::SetInt(sprite_shader, uniforms.reveal_enabled, image_cue.asset_fx.reveal.enabled ? 1 : 0);
+                    rev::shader::SetInt(sprite_shader, uniforms.reveal_type, image_cue.asset_fx.reveal.type);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_progress, reveal_progress);
+                    rev::shader::SetInt(sprite_shader, uniforms.reveal_invert, image_cue.asset_fx.reveal.invert ? 1 : 0);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_angle, image_cue.asset_fx.reveal.angle);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_softness, image_cue.asset_fx.reveal.softness);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_scale, image_cue.asset_fx.reveal.scale);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_density, image_cue.asset_fx.reveal.density);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_seed, (float)image_cue.asset_fx.reveal.seed);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_pixel_size, image_cue.asset_fx.reveal.pixel_size);
+                    rev::shader::SetVec2(sprite_shader, uniforms.reveal_origin, image_cue.asset_fx.reveal.origin[0], image_cue.asset_fx.reveal.origin[1]);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_frequency, image_cue.asset_fx.reveal.frequency);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_edge_width, image_cue.asset_fx.reveal.edge_width);
+                    rev::shader::SetVec4(sprite_shader, uniforms.reveal_edge_color,
+                        image_cue.asset_fx.reveal.edge_color[0], image_cue.asset_fx.reveal.edge_color[1],
+                        image_cue.asset_fx.reveal.edge_color[2], image_cue.asset_fx.reveal.edge_color[3]);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_edge_intensity, image_cue.asset_fx.reveal.edge_intensity);
+                    rev::shader::SetVec3(sprite_shader, uniforms.reveal_target_color,
+                        image_cue.asset_fx.reveal.target_color[0], image_cue.asset_fx.reveal.target_color[1],
+                        image_cue.asset_fx.reveal.target_color[2]);
+                    rev::shader::SetFloat(sprite_shader, uniforms.reveal_color_tolerance, image_cue.asset_fx.reveal.color_tolerance);
+                    rev::shader::SetInt(sprite_shader, uniforms.reveal_rgb_channel, image_cue.asset_fx.reveal.rgb_channel);
+                    if (glActiveTexture && reveal_mask_texes[img_idx].texture_id != 0) {
+                        glActiveTexture(0x84C1u);
+                        glBindTexture(GL_TEXTURE_2D, reveal_mask_texes[img_idx].texture_id);
+                        rev::shader::SetInt(sprite_shader, uniforms.reveal_mask, 1);
+                    }
                     if (glActiveTexture) glActiveTexture(GL_TEXTURE0);
                     if (!render_layer_post(draw_image_tex->texture_id, x, y, w, h, anim_rotation,
                                            anim_opacity * ComputeEffectOpacity(
@@ -5731,6 +6307,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                     float elapsed_time = time - cue.cue_start;
                     if (elapsed_time < 0.0f) elapsed_time = 0.0f;
+                    ApplySpriteAssetFx(sprite_shader, cue.asset_fx, curves, curve_count, elapsed_time,
+                                       animated_reveal_mask_texes[anim_idx].texture_id);
 
                     float anim_x = cue.x;
                     float anim_y = cue.y;
@@ -5930,6 +6508,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                     float elapsed_time = time - cue.cue_start;
                     if (elapsed_time < 0.0f) elapsed_time = 0.0f;
+                    ApplySpriteAssetFx(sprite_shader, cue.asset_fx, curves, curve_count, elapsed_time,
+                                       pixel_reveal_mask_texes[pixel_idx].texture_id);
                     float anim_x = cue.x;
                     float anim_y = cue.y;
                     float anim_scale = cue.scale;
@@ -6032,6 +6612,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                     float elapsed_time = time - cue.cue_start;
                     if (elapsed_time < 0.0f) continue;
+                    ApplySpriteAssetFx(sprite_shader, cue.asset_fx, curves, curve_count, elapsed_time);
                     rev::particles::EmitterSettings settings = {};
                     auto EvaluateEmitterCurve = [&](int curve_index, float fallback) {
                         if (curve_index < 0 || curve_index >= curve_count) return fallback;
@@ -6262,6 +6843,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     if (depth_on) { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); depth_on = false; }
                     if (!blend_on) { glEnable(GL_BLEND); blend_on = true; }
                     ApplySpriteBlendMode(cue.blend_mode);
+                    ApplySpriteAssetFx(shader_text_shader, cue.asset_fx, curves, curve_count,
+                                       time > cue.cue_start ? time - cue.cue_start : 0.0f);
                     DrawShaderText(shader_text_shader, cue, time,
                                    (float)config.width, (float)config.height,
                                    curves, curve_count);
@@ -6292,6 +6875,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                     // Curve evaluation for text
                     float elapsed_time = time - text_cue.cue_start;
+                    ApplySpriteAssetFx(sprite_shader, text_cue.asset_fx, curves, curve_count,
+                                       elapsed_time < 0.0f ? 0.0f : elapsed_time);
                     float anim_text_x = text_cue.x;
                     float anim_text_y = text_cue.y;
                     float anim_text_size = text_cue.size;
@@ -6339,7 +6924,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     bool has_color_curve = (text_cue.curve_color_r >= 0 || text_cue.curve_color_g >= 0 || text_cue.curve_color_b >= 0);
                     bool has_text_animation = text_cue.animation.version > 0;
                     bool requires_dynamic_text = ((!force_baked) && (text_cue.effect_type >= 3)) ||
-                        has_color_curve || has_text_animation;
+                        has_color_curve || has_text_animation || text_cue.color_animation.enabled;
 
                     float opacity = ComputeEffectOpacity(text_cue.effect_type,
                         text_cue.fade_in_start, text_cue.fade_in_end,
@@ -6355,7 +6940,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                                      0.0f, 0.0f, 9.0f, 0.0f, 0.0f, time, anim_text_rotation, true,
                                      text_cue.alignment,
                                      has_text_animation ? &text_cue.animation : nullptr,
-                                     elapsed_time);
+                                     elapsed_time, &text_cue.color_animation);
                         continue;
                     }
 
@@ -6438,6 +7023,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
 
                     float elapsed_time = time - cue.cue_start;
                     if (elapsed_time < 0.0f) elapsed_time = 0.0f;
+                    ApplySpriteAssetFx(sprite_shader, cue.asset_fx, curves, curve_count, elapsed_time);
 
                     float anim_x = cue.x;
                     float anim_y = cue.y;
@@ -6570,7 +7156,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     TextTexture frame_text_tex = {};
                     bool frame_tex_transient = false;
                     bool force_baked = scroll_text_force_baked[scroll_idx];
-                    if (force_baked) {
+                    if (force_baked && !cue.color_animation.enabled) {
                         frame_text_tex = scroll_text_texes[scroll_idx];
                         if (frame_text_tex.texture_id == 0) {
                             continue;
@@ -6590,7 +7176,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     float scroll_y = anim_y + dir_y * wrapped + jitter_y;
                     if (cue.direction <= 1) scroll_y += wave_offset;
                     else scroll_x += wave_offset;
-                    if (!force_baked && scroll_text_atlases[scroll_idx].texture_id != 0) {
+                    if ((!force_baked || cue.color_animation.enabled) && scroll_text_atlases[scroll_idx].texture_id != 0) {
                         DrawGlyphRun(sprite_shader, &scroll_text_atlases[scroll_idx], glyph_scroll_text,
                                      scroll_x - jitter_x, scroll_y - jitter_y - wave_offset,
                                      glyph_scale, cue.spacing, opacity,
@@ -6599,7 +7185,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                                      anim_wave_amp, anim_wave_freq,
                                      anim_wave_length,
                                      anim_jitter_amp, anim_jitter_freq, elapsed_time, anim_rotation,
-                                     cue.direction <= 1, rev::runtime::TextAlignmentCenter);
+                                     cue.direction <= 1, rev::runtime::TextAlignmentCenter,
+                                     nullptr, elapsed_time, &cue.color_animation);
                         continue;
                     }
                     if (!force_baked || frame_text_tex.texture_id == 0) {
@@ -6647,6 +7234,19 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     rev::mesh::Mesh* mesh_obj = mesh_objs[mesh_idx];
                     if (!mesh_obj) {
                         continue;
+                    }
+
+                    const bool mesh_asset_fx = mesh_cue.asset_fx.reveal.enabled &&
+                        layer_fbo && layer_texture && layer_depth && scene_fbo_ready && sprite_shader;
+                    if (mesh_asset_fx) {
+                        glBindFramebuffer_rt(0x8D40, layer_fbo);
+                        glViewport(0, 0, config.width, config.height);
+                        glDisable(GL_BLEND);
+                        glDepthMask(GL_TRUE);
+                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                        blend_on = false;
+                        depth_on = false;
                     }
 
                     if (!depth_on) {
@@ -6819,12 +7419,11 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                         anim_fov, aspect);
                     Mat4LookAt(view_mat, eye, center, up_v);
                     Mat4Model(model_mat, anim_pos, anim_rot, anim_scale);  // Use animated transform
-                    float light_direction[3] = {0.0f, -1.0f, 0.0f};
-                    const bool directional_light = mesh_cue.use_imported_light &&
-                        mesh_obj->has_imported_light && mesh_obj->imported_light_type == 1;
-                    const bool spot_light = mesh_cue.use_imported_light &&
-                        mesh_obj->has_imported_light && mesh_obj->imported_light_type == 3;
-                    if (directional_light || spot_light) {
+                    float light_direction[3] = {-0.45f, -1.0f, -0.35f};
+                    const bool imported_light = mesh_cue.use_imported_light && mesh_obj->has_imported_light;
+                    const bool directional_light = !imported_light || mesh_obj->imported_light_type == 1;
+                    const bool spot_light = imported_light && mesh_obj->imported_light_type == 3;
+                    if (imported_light && (directional_light || spot_light)) {
                         memcpy(light_direction, mesh_obj->imported_light_direction, sizeof(light_direction));
                         if (node_delta_mats && mesh_obj->imported_light_node_index >= 0 &&
                             mesh_obj->imported_light_node_index < (int)mesh_obj->imported_node_count) {
@@ -6834,15 +7433,15 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                             light_direction[1]=d[1]*x+d[5]*y+d[9]*z;
                             light_direction[2]=d[2]*x+d[6]*y+d[10]*z;
                         }
-                        if (directional_light) {
-                            rev::mesh::RenderDirectionalShadow(&mesh_shadow, mesh_obj, model_mat, light_direction);
-                            rev::shader::Use(mesh_shader);
-                        }
+                    }
+                    if (directional_light) {
+                        rev::mesh::RenderDirectionalShadow(&mesh_shadow, mesh_obj, model_mat, light_direction);
+                        rev::shader::Use(mesh_shader);
                     }
                     rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_directional"), directional_light ? 1 : 0);
                     rev::shader::SetVec3(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_color"), mesh_obj->imported_light_color[0], mesh_obj->imported_light_color[1], mesh_obj->imported_light_color[2]);
-                    rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_intensity"), mesh_cue.use_imported_light ? mesh_obj->imported_light_intensity : 1.0f);
-                    rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_type"), mesh_cue.use_imported_light ? mesh_obj->imported_light_type : 2);
+                    rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_intensity"), imported_light ? mesh_obj->imported_light_intensity : 1.0f);
+                    rev::shader::SetInt(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_type"), imported_light ? mesh_obj->imported_light_type : 1);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_light_range"), mesh_obj->imported_light_range);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_spot_inner"), mesh_obj->imported_light_inner_cone);
                     rev::shader::SetFloat(mesh_shader, rev::shader::GetUniformLocation(mesh_shader, "u_spot_outer"), mesh_obj->imported_light_outer_cone);
@@ -7093,6 +7692,33 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
                     }
                     delete[] node_delta_mats;
                     glDisable(GL_CULL_FACE);
+                    if (mesh_asset_fx) {
+                        glDepthMask(GL_TRUE);
+                        glDisable(GL_DEPTH_TEST);
+                        depth_on = false;
+                        glBindFramebuffer_rt(0x8D40, scene_fbo);
+                        glViewport(0, 0, config.width, config.height);
+                        glEnable(GL_BLEND);
+                        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                        blend_on = true;
+                        rev::shader::Use(sprite_shader);
+                        const SpriteUniformCache uniforms = GetSpriteUniformCache(sprite_shader);
+                        rev::shader::SetVec2(sprite_shader, uniforms.position, 0.0f, 0.0f);
+                        rev::shader::SetVec2(sprite_shader, uniforms.size, 1.0f, 1.0f);
+                        rev::shader::SetFloat(sprite_shader, uniforms.rotation, 0.0f);
+                        rev::shader::SetFloat(sprite_shader, uniforms.opacity, 1.0f);
+                        rev::shader::SetVec3(sprite_shader, uniforms.color, 1.0f, 1.0f, 1.0f);
+                        rev::shader::SetVec4(sprite_shader, uniforms.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+                        rev::shader::SetFloat(sprite_shader, rev::shader::GetUniformLocation(sprite_shader, "u_flip_v"), 0.0f);
+                        ApplySpriteAssetFx(sprite_shader, mesh_cue.asset_fx, curves, curve_count,
+                                           time - mesh_cue.cue_start);
+                        if (glActiveTexture) glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, layer_texture);
+                        rev::shader::SetInt(sprite_shader, uniforms.texture, 0);
+                        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                        rev::shader::SetFloat(sprite_shader, rev::shader::GetUniformLocation(sprite_shader, "u_flip_v"), 1.0f);
+                        rev::shader::SetInt(sprite_shader, uniforms.reveal_enabled, 0);
+                    }
                 }
 #endif
             }
@@ -7523,9 +8149,23 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
             glDeleteTextures(1, &image_texes[ii].texture_id);
             image_texes[ii].texture_id = 0;
         }
+        if (reveal_mask_texes[ii].texture_id != 0) {
+            glDeleteTextures(1, &reveal_mask_texes[ii].texture_id);
+            reveal_mask_texes[ii].texture_id = 0;
+        }
+    }
+    for (int ai = 0; ai < animated_sprite_cue_count; ++ai) {
+        if (animated_reveal_mask_texes[ai].texture_id != 0) {
+            glDeleteTextures(1, &animated_reveal_mask_texes[ai].texture_id);
+            animated_reveal_mask_texes[ai].texture_id = 0;
+        }
     }
 #if HIMYM_USE_PIXEL
     for (int pi = 0; pi < pixel_cue_count; ++pi) {
+        if (pixel_reveal_mask_texes[pi].texture_id != 0) {
+            glDeleteTextures(1, &pixel_reveal_mask_texes[pi].texture_id);
+            pixel_reveal_mask_texes[pi].texture_id = 0;
+        }
         DestroyAnimation(pixel_animations[pi]);
         pixel_animations[pi] = nullptr;
     }
@@ -7558,6 +8198,8 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     if (mesh_shader) {
         rev::shader::DestroyProgram(mesh_shader);
     }
+    if (environment_texture) glDeleteTextures(1, &environment_texture);
+    if (environment_background_shader) rev::shader::DestroyProgram(environment_background_shader);
     rev::mesh::DestroyShadowMap(&mesh_shadow);
     for (int mi = 0; mi < mesh_cue_count; ++mi) {
         if (mesh_objs[mi]) {
@@ -7586,6 +8228,7 @@ printf("Summary: shaders=%d curves=%d image=%d anim_sprite=%d text=%d scroll=%d 
     if (post_texture) glDeleteTextures(1, &post_texture);
     if (history_texture) glDeleteTextures(1, &history_texture);
     if (layer_texture) glDeleteTextures(1, &layer_texture);
+    if (layer_depth && glDeleteRenderbuffers_rt) glDeleteRenderbuffers_rt(1, &layer_depth);
     if (scene_depth && glDeleteRenderbuffers_rt) glDeleteRenderbuffers_rt(1, &scene_depth);
     if (scene_fbo && glDeleteFramebuffers_rt) glDeleteFramebuffers_rt(1, &scene_fbo);
     if (post_fbo && glDeleteFramebuffers_rt) glDeleteFramebuffers_rt(1, &post_fbo);

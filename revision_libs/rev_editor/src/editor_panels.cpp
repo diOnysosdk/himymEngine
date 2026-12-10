@@ -128,7 +128,8 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             ImageCue identity = scene->image_cues[index];
             ImageCue& cue = scene->image_cues[index]; cue = g_cue_parameter_clipboard.image;
             strcpy_s(cue.asset_key, identity.asset_key); strcpy_s(cue.asset_path, identity.asset_path);
-            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity};
+            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation,
+                             &cue.curve_opacity, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             CloneClipboardEffectCurves(project, cue.post_effects, cue.post_effect_count, cloned_indices, &curve_clone_failed);
             CloneClipboardShaderCurves(project, cue.shaders, cue.shader_count, cloned_indices, &curve_clone_failed);
@@ -139,7 +140,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             AnimatedSpriteCue identity = scene->animated_sprite_cues[index];
             AnimatedSpriteCue& cue = scene->animated_sprite_cues[index]; cue = g_cue_parameter_clipboard.animated_sprite;
             strcpy_s(cue.sprite_name, identity.sprite_name); strcpy_s(cue.frame_keys_csv, identity.frame_keys_csv); strcpy_s(cue.frame_paths_csv, identity.frame_paths_csv);
-            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity, &cue.curve_frame};
+            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity, &cue.curve_frame, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             CloneClipboardEffectCurves(project, cue.post_effects, cue.post_effect_count, cloned_indices, &curve_clone_failed);
             CloneClipboardShaderCurves(project, cue.shaders, cue.shader_count, cloned_indices, &curve_clone_failed);
@@ -150,7 +151,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             PixelCue identity = scene->pixel_cues[index];
             PixelCue& cue = scene->pixel_cues[index]; cue = g_cue_parameter_clipboard.pixel;
             strcpy_s(cue.asset_key, identity.asset_key); strcpy_s(cue.asset_path, identity.asset_path);
-            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity, &cue.curve_frame, &cue.curve_palette_offset};
+            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity, &cue.curve_frame, &cue.curve_palette_offset, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             CloneClipboardEffectCurves(project, cue.post_effects, cue.post_effect_count, cloned_indices, &curve_clone_failed);
             CloneClipboardShaderCurves(project, cue.shaders, cue.shader_count, cloned_indices, &curve_clone_failed);
@@ -164,7 +165,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             cue.visual_source = identity.visual_source; cue.primitive_shape = identity.primitive_shape;
             int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_scale, &cue.curve_rotation, &cue.curve_opacity,
                 &cue.curve_emission_rate, &cue.curve_speed_min, &cue.curve_speed_max, &cue.curve_lifetime_min,
-                &cue.curve_lifetime_max, &cue.curve_scale_min, &cue.curve_scale_max};
+                &cue.curve_lifetime_max, &cue.curve_scale_min, &cue.curve_scale_max, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             CloneClipboardEffectCurves(project, cue.post_effects, cue.post_effect_count, cloned_indices, &curve_clone_failed);
             CloneClipboardShaderCurves(project, cue.shaders, cue.shader_count, cloned_indices, &curve_clone_failed);
@@ -177,7 +178,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             strcpy_s(cue.baked_asset_key, identity.baked_asset_key); strcpy_s(cue.baked_asset_path, identity.baked_asset_path);
             strcpy_s(cue.glyph_atlas_key, identity.glyph_atlas_key); strcpy_s(cue.glyph_atlas_path, identity.glyph_atlas_path);
             strcpy_s(cue.glyph_meta_key, identity.glyph_meta_key); strcpy_s(cue.glyph_meta_path, identity.glyph_meta_path);
-            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_size, &cue.curve_rotation, &cue.curve_color_r, &cue.curve_color_g, &cue.curve_color_b};
+            int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_size, &cue.curve_rotation, &cue.curve_color_r, &cue.curve_color_g, &cue.curve_color_b, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             editor->editing_text = cue;
         } break;
@@ -190,7 +191,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             strcpy_s(cue.glyph_meta_key, identity.glyph_meta_key); strcpy_s(cue.glyph_meta_path, identity.glyph_meta_path);
             int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_speed, &cue.curve_size, &cue.curve_rotation,
                 &cue.curve_opacity, &cue.curve_color_r, &cue.curve_color_g, &cue.curve_color_b, &cue.curve_wave_amp,
-                &cue.curve_wave_freq, &cue.curve_wave_length, &cue.curve_jitter_amp, &cue.curve_jitter_freq};
+                &cue.curve_wave_freq, &cue.curve_wave_length, &cue.curve_jitter_amp, &cue.curve_jitter_freq, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             editor->editing_scroll_text = cue;
         } break;
@@ -199,7 +200,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             ShaderTextCue identity = scene->shader_text_cues[index]; ShaderTextCue& cue = scene->shader_text_cues[index]; cue = g_cue_parameter_clipboard.shader_text;
             strcpy_s(cue.text, identity.text);
             int* fields[] = {&cue.curve_x, &cue.curve_y, &cue.curve_size, &cue.curve_color_r, &cue.curve_color_g,
-                &cue.curve_color_b, &cue.curve_opacity, &cue.curve_speed, &cue.curve_spacing};
+                &cue.curve_color_b, &cue.curve_opacity, &cue.curve_speed, &cue.curve_spacing, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             editor->editing_shader_text = cue;
         } break;
@@ -210,7 +211,7 @@ static bool PasteSelectedCueParameters(EditorContext* editor, SceneBlock* scene)
             int* fields[] = {&cue.curve_pos_x, &cue.curve_pos_y, &cue.curve_pos_z, &cue.curve_rot_x, &cue.curve_rot_y,
                 &cue.curve_rot_z, &cue.curve_scale_x, &cue.curve_scale_y, &cue.curve_scale_z, &cue.curve_color_r,
                 &cue.curve_color_g, &cue.curve_color_b, &cue.curve_color_a, &cue.curve_mesh_size,
-                &cue.curve_metallic, &cue.curve_roughness, &cue.curve_fov};
+                &cue.curve_metallic, &cue.curve_roughness, &cue.curve_fov, &cue.asset_fx.reveal.curve_progress};
             CloneClipboardCurveFields(project, fields, (int)_countof(fields), cloned_indices, &curve_clone_failed);
             editor->editing_mesh = cue;
         } break;
@@ -434,6 +435,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_opacity, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_exposure_ramp, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_fade_ramp, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
         }
 
         for (int i = 0; i < scene->image_cue_count; ++i) {
@@ -443,6 +445,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_scale, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_rotation, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_opacity, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
             for (int e = 0; e < cue->post_effect_count; ++e) {
                 LayerPostEffect* effect = &cue->post_effects[e];
                 UpdateCurveRefAfterDelete(&effect->curve_intensity, deleted_curve);
@@ -466,6 +469,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_rotation, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_opacity, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_frame, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
             for (int e = 0; e < cue->post_effect_count; ++e) {
                 LayerPostEffect* effect = &cue->post_effects[e];
                 UpdateCurveRefAfterDelete(&effect->curve_intensity, deleted_curve);
@@ -490,6 +494,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_opacity, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_frame, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_palette_offset, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
             for (int e = 0; e < cue->post_effect_count; ++e) {
                 LayerPostEffect* effect = &cue->post_effects[e];
                 UpdateCurveRefAfterDelete(&effect->curve_intensity, deleted_curve);
@@ -515,6 +520,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_color_r, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_color_g, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_color_b, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
         }
 
         for (int i = 0; i < scene->scroll_text_cue_count; ++i) {
@@ -533,6 +539,13 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_wave_length, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_jitter_amp, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_jitter_freq, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
+        }
+
+        for (int i = 0; i < scene->shader_text_cue_count; ++i) {
+            ShaderTextCue* cue = &scene->shader_text_cues[i];
+            int* fields[] = {&cue->curve_x,&cue->curve_y,&cue->curve_size,&cue->curve_color_r,&cue->curve_color_g,&cue->curve_color_b,&cue->curve_opacity,&cue->curve_speed,&cue->curve_spacing,&cue->asset_fx.reveal.curve_progress};
+            for (int* field : fields) UpdateCurveRefAfterDelete(field, deleted_curve);
         }
 
         for (int i = 0; i < scene->mesh_cue_count; ++i) {
@@ -550,6 +563,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&cue->curve_color_g, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_color_b, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_color_a, deleted_curve);
+            UpdateCurveRefAfterDelete(&cue->asset_fx.reveal.curve_progress, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_mesh_size, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_metallic, deleted_curve);
             UpdateCurveRefAfterDelete(&cue->curve_roughness, deleted_curve);
@@ -578,6 +592,7 @@ void ReindexCurveReferencesAfterDelete(ProjectData* project, int deleted_curve)
             UpdateCurveRefAfterDelete(&effect->curve_color_a, deleted_curve);
             UpdateCurveRefAfterDelete(&effect->curve_amount, deleted_curve);
         }
+        UpdateCurveRefAfterDelete(&scene->scene_asset_fx.reveal.curve_progress, deleted_curve);
     }
 }
 
@@ -648,6 +663,7 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(cue->curve_opacity, curve_index, "Shader Opacity", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_exposure_ramp, curve_index, "Shader Exposure Ramp", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_fade_ramp, curve_index, "Shader Fade Ramp", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Shader Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
         }
 
         for (int i = 0; i < scene->image_cue_count; ++i) {
@@ -659,6 +675,7 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(cue->curve_scale, curve_index, "Image Scale", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_rotation, curve_index, "Image Rotation", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_opacity, curve_index, "Image Opacity", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Reveal Progress", owner, &usage_count, first_usage, sizeof(first_usage));
             for (int e = 0; e < cue->post_effect_count; ++e) {
                 LayerPostEffect* effect = &cue->post_effects[e];
                 RegisterCurveUsage(effect->curve_intensity, curve_index, "Layer Effect Intensity", owner, &usage_count, first_usage, sizeof(first_usage));
@@ -681,6 +698,7 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(cue->curve_rotation, curve_index, "AnimSprite Rotation", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_opacity, curve_index, "AnimSprite Opacity", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_frame, curve_index, "AnimSprite Frame", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
             for (int e = 0; e < cue->post_effect_count; ++e) {
                 LayerPostEffect* effect = &cue->post_effects[e];
                 RegisterCurveUsage(effect->curve_intensity, curve_index, "Layer Effect Intensity", owner, &usage_count, first_usage, sizeof(first_usage));
@@ -691,6 +709,20 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
                 RegisterCurveUsage(effect->curve_color_b, curve_index, "Layer Effect Color B", owner, &usage_count, first_usage, sizeof(first_usage));
                 RegisterCurveUsage(effect->curve_color_a, curve_index, "Layer Effect Color A", owner, &usage_count, first_usage, sizeof(first_usage));
             }
+        }
+
+        for (int i = 0; i < scene->pixel_cue_count; ++i) {
+            PixelCue* cue = &scene->pixel_cues[i];
+            char owner[128] = {};
+            snprintf(owner, sizeof(owner), "%s/%s", scene_name, cue->asset_key[0] ? cue->asset_key : "pixel");
+            RegisterCurveUsage(cue->curve_x, curve_index, "Pixel X", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_y, curve_index, "Pixel Y", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_scale, curve_index, "Pixel Scale", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_rotation, curve_index, "Pixel Rotation", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_opacity, curve_index, "Pixel Opacity", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_frame, curve_index, "Pixel Frame", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->curve_palette_offset, curve_index, "Pixel Palette", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
         }
 
         for (int i = 0; i < scene->text_cue_count; ++i) {
@@ -709,6 +741,23 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(cue->curve_color_r, curve_index, "Text Color R", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_color_g, curve_index, "Text Color G", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_color_b, curve_index, "Text Color B", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
+        }
+
+        for (int i = 0; i < scene->scroll_text_cue_count; ++i) {
+            ScrollTextCue* cue = &scene->scroll_text_cues[i]; char owner[128] = {};
+            snprintf(owner, sizeof(owner), "%s/Scroll Text", scene_name);
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
+        }
+        for (int i = 0; i < scene->shader_text_cue_count; ++i) {
+            ShaderTextCue* cue = &scene->shader_text_cues[i]; char owner[128] = {};
+            snprintf(owner, sizeof(owner), "%s/Shader Text", scene_name);
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
+        }
+        for (int i = 0; i < scene->pixel_emitter_cue_count; ++i) {
+            PixelEmitterCue* cue = &scene->pixel_emitter_cues[i]; char owner[128] = {};
+            snprintf(owner, sizeof(owner), "%s/Pixel Emitter", scene_name);
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
         }
 
         for (int i = 0; i < scene->mesh_cue_count; ++i) {
@@ -723,6 +772,7 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(cue->curve_rot_z, curve_index, "Mesh Rot Z", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_scale_x, curve_index, "Mesh Scale X", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_scale_y, curve_index, "Mesh Scale Y", owner, &usage_count, first_usage, sizeof(first_usage));
+            RegisterCurveUsage(cue->asset_fx.reveal.curve_progress, curve_index, "Mesh Asset FX Progress", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_scale_z, curve_index, "Mesh Scale Z", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_color_r, curve_index, "Mesh Color R", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(cue->curve_color_g, curve_index, "Mesh Color G", owner, &usage_count, first_usage, sizeof(first_usage));
@@ -760,6 +810,8 @@ void BuildCurveDisplayLabelInternal(EditorContext* editor, int curve_index, char
             RegisterCurveUsage(effect->curve_color_a, curve_index, "Scene Layer Color A", owner, &usage_count, first_usage, sizeof(first_usage));
             RegisterCurveUsage(effect->curve_amount, curve_index, "Scene Layer Amount", owner, &usage_count, first_usage, sizeof(first_usage));
         }
+        RegisterCurveUsage(scene->scene_asset_fx.reveal.curve_progress, curve_index,
+                           "Scene Asset FX Progress", scene_name, &usage_count, first_usage, sizeof(first_usage));
     }
 
     int points = editor->project->curves[curve_index].point_count;
@@ -808,6 +860,7 @@ static int AllocateCurveSlotForPanel(EditorContext* editor, float start_v, float
             mark(cue->curve_palette_mid_g); mark(cue->curve_palette_mid_b); mark(cue->curve_palette_high_r);
             mark(cue->curve_palette_high_g); mark(cue->curve_palette_high_b); mark(cue->curve_opacity);
             mark(cue->curve_exposure_ramp); mark(cue->curve_fade_ramp);
+            mark(cue->asset_fx.reveal.curve_progress);
         }
         for (int i = 0; i < scene->image_cue_count; ++i) {
             ImageCue* cue = &scene->image_cues[i];
@@ -845,6 +898,7 @@ static int AllocateCurveSlotForPanel(EditorContext* editor, float start_v, float
             mark(cue->curve_scale_x); mark(cue->curve_scale_y); mark(cue->curve_scale_z);
             mark(cue->curve_color_r); mark(cue->curve_color_g); mark(cue->curve_color_b); mark(cue->curve_color_a);
             mark(cue->curve_mesh_size); mark(cue->curve_metallic); mark(cue->curve_roughness); mark(cue->curve_fov);
+            mark(cue->asset_fx.reveal.curve_progress);
         }
         for (int i = 0; i < scene->scene_layer_post_effect_count; ++i) {
             LayerPostEffect* effect = &scene->scene_layer_post_effects[i];
@@ -852,6 +906,7 @@ static int AllocateCurveSlotForPanel(EditorContext* editor, float start_v, float
             mark(effect->curve_color_r); mark(effect->curve_color_g); mark(effect->curve_color_b);
             mark(effect->curve_color_a); mark(effect->curve_amount);
         }
+        mark(scene->scene_asset_fx.reveal.curve_progress);
     }
 
     for (int i = 0; i < editor->project->curve_count; ++i) {
@@ -928,6 +983,108 @@ void RenderTimeline(EditorContext* editor) {
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Keep current track across scene changes unless a different music cue becomes active.");
+        }
+
+        if (ImGui::CollapsingHeader("High Detail Environment")) {
+            rev::runtime::EnvironmentSettings& environment = editor->project->environment;
+            static char environment_import_status[256] = {};
+            auto ApplyEnvironmentSettings = [&]() {
+                editor->project->modified = true;
+                if (editor->project->project_path[0])
+                    SaveProject(editor, editor->project->project_path);
+                const int preview_width = editor->preview_width;
+                const int preview_height = editor->preview_height;
+                if (editor->preview_initialized) {
+                    CleanupPreview(editor);
+                    InitializePreview(editor, preview_width, preview_height);
+                }
+            };
+            const bool can_import_environment = editor->project->assets_path[0] != '\0';
+            if (!can_import_environment) ImGui::BeginDisabled();
+            if (ImGui::Button("Import HDR...##environment")) {
+                OPENFILENAMEA ofn = {};
+                char source_path[512] = {};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = (HWND)editor->window->hwnd;
+                ofn.lpstrFile = source_path;
+                ofn.nMaxFile = sizeof(source_path);
+                ofn.lpstrFilter = "Radiance HDR Files\0*.hdr\0All Files\0*.*\0";
+                ofn.nFilterIndex = 1;
+                ofn.lpstrInitialDir = editor->project->assets_path;
+                ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameA(&ofn)) {
+                    rev::runtime::HdrImage validation_image = {};
+                    if (!rev::runtime::LoadRadianceHdr(source_path, &validation_image)) {
+                        strncpy_s(environment_import_status, "Import failed: unsupported or invalid Radiance HDR file.", _TRUNCATE);
+                    } else {
+                        rev::runtime::FreeHdrImage(&validation_image);
+                        const char* filename = strrchr(source_path, '\\');
+                        if (!filename) filename = strrchr(source_path, '/');
+                        filename = filename ? filename + 1 : source_path;
+                        char destination[512] = {};
+                        snprintf(destination, sizeof(destination), "%s\\%s",
+                                 editor->project->assets_path, filename);
+                        const bool same_file = _stricmp(source_path, destination) == 0;
+                        if (!same_file && !CopyFileA(source_path, destination, FALSE)) {
+                            snprintf(environment_import_status, sizeof(environment_import_status),
+                                     "Import failed while copying to project assets (error %lu).", GetLastError());
+                        } else {
+                            strncpy_s(environment.asset_key, filename, _TRUNCATE);
+                            char* extension = strrchr(environment.asset_key, '.');
+                            if (extension) *extension = '\0';
+                            strncpy_s(environment.asset_path, destination, _TRUNCATE);
+                            for (char* p = environment.asset_path; *p; ++p) if (*p == '\\') *p = '/';
+                            environment.enabled = 1;
+                            editor->project->modified = true;
+                            if (editor->project->project_path[0])
+                                SaveProject(editor, editor->project->project_path);
+                            const int preview_width = editor->preview_width;
+                            const int preview_height = editor->preview_height;
+                            if (editor->preview_initialized) {
+                                CleanupPreview(editor);
+                                InitializePreview(editor, preview_width, preview_height);
+                            }
+                            snprintf(environment_import_status, sizeof(environment_import_status),
+                                     "Imported %s", filename);
+                        }
+                    }
+                }
+            }
+            if (!can_import_environment) {
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("Save the project before importing an HDR environment.");
+            }
+            if (environment_import_status[0]) ImGui::TextWrapped("%s", environment_import_status);
+            bool enabled = environment.enabled != 0;
+            if (ImGui::Checkbox("Enabled##environment", &enabled)) {
+                environment.enabled = enabled ? 1 : 0;
+                ApplyEnvironmentSettings();
+                strncpy_s(environment_import_status,
+                          enabled ? "Environment enabled." : "Environment disabled; procedural fallback active.",
+                          _TRUNCATE);
+            }
+            ImGui::Text("Asset: %s", environment.asset_key[0] ? environment.asset_key : "None");
+            if (environment.asset_path[0]) ImGui::TextWrapped("%s", environment.asset_path);
+            if (ImGui::DragFloat("Intensity##environment", &environment.intensity,
+                                 0.01f, 0.0f, 16.0f)) editor->project->modified = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) ApplyEnvironmentSettings();
+            if (ImGui::DragFloat("Rotation##environment", &environment.rotation_degrees,
+                                 0.25f, -360.0f, 360.0f, "%.1f deg")) editor->project->modified = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) ApplyEnvironmentSettings();
+            bool background_visible = environment.background_visible != 0;
+            if (ImGui::Checkbox("Visible Background##environment", &background_visible)) {
+                environment.background_visible = background_visible ? 1 : 0;
+                ApplyEnvironmentSettings();
+            }
+            if (ImGui::DragFloat("Background Exposure##environment",
+                                 &environment.background_exposure, 0.01f, 0.0f, 16.0f))
+                editor->project->modified = true;
+            if (ImGui::IsItemDeactivatedAfterEdit()) ApplyEnvironmentSettings();
+            if (ImGui::Button("Apply Environment Settings##environment")) {
+                ApplyEnvironmentSettings();
+                strncpy_s(environment_import_status, "Environment settings applied and preview refreshed.", _TRUNCATE);
+            }
+            ImGui::TextDisabled("HIGH_DETAIL only; missing assets use the procedural environment.");
         }
         
         ImGui::SliderFloat("Zoom", &editor->timeline_zoom, 0.1f, 10.0f);
@@ -1474,6 +1631,8 @@ void RenderProperties(EditorContext* editor) {
                                    &scene->scene_layer_post_effect_count,
                                    &editor->project->modified, "scene_layer", -1,
                                    editor->selected_scene_index);
+            if (DrawSharedAssetFxSection(editor, &scene->scene_asset_fx, "scene_asset_fx", -1))
+                editor->project->modified = true;
             
             ImGui::Separator();
             
@@ -1543,6 +1702,7 @@ void RenderProperties(EditorContext* editor) {
                 cue.curve_scale = -1;
                 cue.curve_rotation = -1;
                 cue.curve_opacity = -1;
+                rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
                 int new_index = AddImageCue(scene, cue);
                 editor->editing_image = scene->image_cues[new_index];
                 editor->selected_cue_index = new_index;
@@ -1553,6 +1713,7 @@ void RenderProperties(EditorContext* editor) {
 
             if (ImGui::Button("+ Animated Sprite Cue")) {
                 AnimatedSpriteCue cue = {};
+                rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
                 snprintf(cue.sprite_name, sizeof(cue.sprite_name), "sprite_%d", scene->animated_sprite_cue_count);
                 cue.x = 0.5f;
                 cue.y = 0.5f;
@@ -1585,6 +1746,7 @@ void RenderProperties(EditorContext* editor) {
 
             if (ImGui::Button("+ Pixel Cue")) {
                 PixelCue cue = {};
+                rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
                 snprintf(cue.asset_key, sizeof(cue.asset_key), "pixel_%d.pix", scene->pixel_cue_count);
                 cue.x = 0.5f;
                 cue.y = 0.5f;
@@ -1766,6 +1928,7 @@ void RenderProperties(EditorContext* editor) {
             ImGui::SameLine();
             if (ImGui::Button("+ Mesh Cue")) {
                 MeshCue cue = {};
+                rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
                 cue.mesh_type  = 0;
                 cue.mesh_size  = 1.0f;
                 cue.mesh_param = 16.0f;

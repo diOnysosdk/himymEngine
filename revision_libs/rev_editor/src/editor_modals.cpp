@@ -17,6 +17,129 @@
 namespace rev {
 namespace editor {
 
+static bool DrawTextColorAnimationControls(rev::runtime::TextColorAnimation* animation,
+                                           const rev::runtime::ColorRGB* base_color,
+                                           const char* id) {
+    if (!animation) return false;
+    bool changed = false;
+    ImGui::PushID(id);
+    if (ImGui::CollapsingHeader("Color Fade / Sweep")) {
+        bool enabled = animation->enabled != 0;
+        if (ImGui::Checkbox("Enabled", &enabled)) {
+            if (enabled && animation->speed == 0.0f && animation->spatial_cycles == 0.0f &&
+                animation->amount == 0.0f) {
+                rev::runtime::InitializeTextColorAnimation(animation);
+                if (base_color) {
+                    animation->stop_colors[0] = *base_color;
+                    animation->stop_colors[1] = animation->color_b;
+                }
+            }
+            animation->enabled = enabled ? 1 : 0;
+            changed = true;
+        }
+        if (animation->enabled) {
+            const char* waveforms[] = {"Linear", "Sine", "Cosine", "Triangle", "Saw"};
+            changed |= ImGui::Combo("Waveform", &animation->waveform, waveforms, 5);
+            const char* time_directions[] = {"Forward", "Reverse"};
+            changed |= ImGui::Combo("Time direction", &animation->time_direction, time_directions, 2);
+            const char* spatial_directions[] = {
+                "Left to right", "Right to left", "Top to bottom", "Bottom to top"
+            };
+            changed |= ImGui::Combo("Sweep direction", &animation->spatial_direction,
+                                    spatial_directions, 4);
+            const char* playback_modes[] = {"Clamp", "Loop", "Ping-Pong"};
+            changed |= ImGui::Combo("Playback", &animation->playback_mode, playback_modes, 3);
+            changed |= ImGui::SliderFloat("Speed", &animation->speed, 0.0f, 10.0f, "%.2f cycles/s");
+            changed |= ImGui::SliderFloat("Spatial cycles", &animation->spatial_cycles, 0.0f, 16.0f);
+            changed |= ImGui::SliderFloat("Phase", &animation->phase, -1.0f, 1.0f);
+            changed |= ImGui::SliderFloat("Amount", &animation->amount, 0.0f, 1.0f);
+
+            ImGui::Text("Gradient stops");
+            int remove_stop = -1;
+            for (int i = 0; i < animation->stop_count && i < rev::runtime::kMaxTextColorStops; ++i) {
+                ImGui::PushID(i);
+                ImGui::SetNextItemWidth(110.0f);
+                if (ImGui::SliderFloat("Position", &animation->stop_positions[i], 0.0f, 1.0f, "%.3f")) changed = true;
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(190.0f);
+                if (ImGui::ColorEdit3("Color", &animation->stop_colors[i].r,
+                                      ImGuiColorEditFlags_NoInputs)) changed = true;
+                if (animation->stop_count > 2) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Remove")) remove_stop = i;
+                }
+                ImGui::PopID();
+            }
+            if (remove_stop >= 0) {
+                for (int i = remove_stop; i + 1 < animation->stop_count; ++i) {
+                    animation->stop_positions[i] = animation->stop_positions[i + 1];
+                    animation->stop_colors[i] = animation->stop_colors[i + 1];
+                }
+                --animation->stop_count;
+                changed = true;
+            }
+            if (animation->stop_count < rev::runtime::kMaxTextColorStops && ImGui::Button("Add color stop")) {
+                const int i = animation->stop_count++;
+                animation->stop_positions[i] = 0.5f;
+                animation->stop_colors[i] = animation->stop_colors[i - 1];
+                changed = true;
+            }
+            if (changed) {
+                for (int i = 0; i + 1 < animation->stop_count; ++i) {
+                    for (int j = i + 1; j < animation->stop_count; ++j) {
+                        if (animation->stop_positions[j] < animation->stop_positions[i]) {
+                            float position = animation->stop_positions[i];
+                            animation->stop_positions[i] = animation->stop_positions[j];
+                            animation->stop_positions[j] = position;
+                            rev::runtime::ColorRGB color = animation->stop_colors[i];
+                            animation->stop_colors[i] = animation->stop_colors[j];
+                            animation->stop_colors[j] = color;
+                        }
+                    }
+                }
+            }
+
+            ImGui::Text("Live cycle preview");
+            float preview_width = ImGui::GetContentRegionAvail().x;
+            if (preview_width > 500.0f) preview_width = 500.0f;
+            if (preview_width < 260.0f) preview_width = 260.0f;
+            const bool vertical_sweep = animation->spatial_direction >= 2;
+            const ImVec2 preview_size(preview_width, vertical_sweep ? 72.0f : 36.0f);
+            const ImVec2 preview_min = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("gradient_preview", preview_size);
+            ImDrawList* draw_list = ImGui::GetWindowDrawList();
+            const int segments = 96;
+            const float preview_time = (float)ImGui::GetTime();
+            const rev::runtime::ColorRGB fallback = base_color ? *base_color : rev::runtime::ColorRGB{1.0f, 1.0f, 1.0f};
+            for (int i = 0; i < segments; ++i) {
+                const float p0 = (float)i / (float)segments;
+                const float p1 = (float)(i + 1) / (float)segments;
+                const rev::runtime::ColorRGB color = rev::runtime::EvaluateTextAnimatedColor(
+                    animation, fallback, preview_time, p0);
+                const ImVec2 segment_min = vertical_sweep
+                    ? ImVec2(preview_min.x, preview_min.y + preview_size.y * p0)
+                    : ImVec2(preview_min.x + preview_size.x * p0, preview_min.y);
+                const ImVec2 segment_max = vertical_sweep
+                    ? ImVec2(preview_min.x + preview_size.x,
+                             preview_min.y + preview_size.y * p1 + 1.0f)
+                    : ImVec2(preview_min.x + preview_size.x * p1 + 1.0f,
+                             preview_min.y + preview_size.y);
+                draw_list->AddRectFilled(
+                    segment_min, segment_max,
+                    IM_COL32((int)(color.r * 255.0f), (int)(color.g * 255.0f),
+                             (int)(color.b * 255.0f), 255));
+            }
+            draw_list->AddRect(preview_min, ImVec2(preview_min.x + preview_size.x, preview_min.y + preview_size.y),
+                               IM_COL32(255, 255, 255, 120));
+        }
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+bool DrawSharedAssetFxSection(EditorContext* editor, rev::runtime::AssetFxConfig* asset_fx,
+                              const char* id, int cue_type);
+
 struct NumberedImageFrame {
     std::string filename;
     unsigned long long number;
@@ -1014,6 +1137,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
             MarkCurveUsed(used, cue->curve_opacity);
             MarkCurveUsed(used, cue->curve_exposure_ramp);
             MarkCurveUsed(used, cue->curve_fade_ramp);
+            MarkCurveUsed(used, cue->asset_fx.reveal.curve_progress);
         }
 
         for (int i = 0; i < scene->image_cue_count; ++i) {
@@ -1022,6 +1146,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
             MarkCurveUsed(used, cue->curve_y);
             MarkCurveUsed(used, cue->curve_scale);
             MarkCurveUsed(used, cue->curve_opacity);
+            MarkCurveUsed(used, cue->asset_fx.reveal.curve_progress);
             for (int e = 0; e < cue->post_effect_count; ++e)
                 MarkLayerPostEffectCurves(used, cue->post_effects[e]);
             for (int shader_index = 0; shader_index < cue->shader_count; ++shader_index)
@@ -1035,6 +1160,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
             MarkCurveUsed(used, cue->curve_scale);
             MarkCurveUsed(used, cue->curve_opacity);
             MarkCurveUsed(used, cue->curve_frame);
+            MarkCurveUsed(used, cue->asset_fx.reveal.curve_progress);
             for (int e = 0; e < cue->post_effect_count; ++e)
                 MarkLayerPostEffectCurves(used, cue->post_effects[e]);
             for (int shader_index = 0; shader_index < cue->shader_count; ++shader_index)
@@ -1047,6 +1173,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
             MarkCurveUsed(used, cue->curve_scale); MarkCurveUsed(used, cue->curve_rotation);
             MarkCurveUsed(used, cue->curve_opacity); MarkCurveUsed(used, cue->curve_frame);
             MarkCurveUsed(used, cue->curve_palette_offset);
+            MarkCurveUsed(used, cue->asset_fx.reveal.curve_progress);
             for (int e = 0; e < cue->post_effect_count; ++e)
                 MarkLayerPostEffectCurves(used, cue->post_effects[e]);
             for (int shader_index = 0; shader_index < cue->shader_count; ++shader_index)
@@ -1097,6 +1224,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
 
         for (int i = 0; i < scene->mesh_cue_count; ++i) {
             MeshCue* cue = &scene->mesh_cues[i];
+            MarkCurveUsed(used, cue->asset_fx.reveal.curve_progress);
             MarkCurveUsed(used, cue->curve_mesh_size);
             MarkCurveUsed(used, cue->curve_pos_x);
             MarkCurveUsed(used, cue->curve_pos_y);
@@ -1129,6 +1257,7 @@ void BuildCurveUsageMap(ProjectData* project, bool* used) {
         }
         for (int i = 0; i < scene->scene_layer_post_effect_count; ++i)
             MarkLayerPostEffectCurves(used, scene->scene_layer_post_effects[i]);
+        MarkCurveUsed(used, scene->scene_asset_fx.reveal.curve_progress);
     }
 }
 
@@ -2336,6 +2465,10 @@ void RenderShaderModal(EditorContext* editor) {
                 }
             }
         };
+        if (editor->shader_palette_picker_apply_pending) {
+            editor->shader_palette_picker_apply_pending = false;
+            AutoSave();
+        }
         // Helper lambda for curve buttons
         auto OpenShaderCurve = [&](int& curve_field, const char* label, float current_value) {
             if (curve_field < 0 && editor->project->curve_count < rev::runtime::kMaxCurves) {
@@ -2605,6 +2738,9 @@ void RenderShaderModal(EditorContext* editor) {
         
         // Palette Low
         ImGui::Text("Low:");
+        ImGui::SameLine();
+        if (ImGui::SmallButton(editor->shader_palette_picker_target == 1 ? "Click preview...##pick_low" : "Pick##pick_low"))
+            editor->shader_palette_picker_target = editor->shader_palette_picker_target == 1 ? 0 : 1;
         if (ImGui::SliderFloat("R##low", &cue->palette_low.r, 0.0f, 1.0f)) AutoSave();
         DrawCurveRecordButton(editor, &cue->curve_palette_low_r, "Shader Palette Low R", nullptr, "shader_palette_low_r");
         ImGui::SameLine();
@@ -2628,6 +2764,9 @@ void RenderShaderModal(EditorContext* editor) {
         
         // Palette Mid
         ImGui::Text("Mid:");
+        ImGui::SameLine();
+        if (ImGui::SmallButton(editor->shader_palette_picker_target == 2 ? "Click preview...##pick_mid" : "Pick##pick_mid"))
+            editor->shader_palette_picker_target = editor->shader_palette_picker_target == 2 ? 0 : 2;
         if (ImGui::SliderFloat("R##mid", &cue->palette_mid.r, 0.0f, 1.0f)) AutoSave();
         DrawCurveRecordButton(editor, &cue->curve_palette_mid_r, "Shader Palette Mid R", nullptr, "shader_palette_mid_r");
         ImGui::SameLine();
@@ -2651,6 +2790,9 @@ void RenderShaderModal(EditorContext* editor) {
         
         // Palette High
         ImGui::Text("High:");
+        ImGui::SameLine();
+        if (ImGui::SmallButton(editor->shader_palette_picker_target == 3 ? "Click preview...##pick_high" : "Pick##pick_high"))
+            editor->shader_palette_picker_target = editor->shader_palette_picker_target == 3 ? 0 : 3;
         if (ImGui::SliderFloat("R##high", &cue->palette_high.r, 0.0f, 1.0f)) AutoSave();
         DrawCurveRecordButton(editor, &cue->curve_palette_high_r, "Shader Palette High R", nullptr, "shader_palette_high_r");
         ImGui::SameLine();
@@ -2839,6 +2981,11 @@ void RenderShaderModal(EditorContext* editor) {
         if (ImGui::InputInt("Order", &cue->layer_order)) AutoSave();
         }
 
+        if (!editor->shader_modal_asset_mode &&
+            DrawSharedAssetFxSection(editor, &cue->asset_fx, "shader_fx", CueTypeShader)) {
+            AutoSave();
+        }
+
         ImGui::Separator();
         if (ImGui::CollapsingHeader("Curve Reuse", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Curve Reuse:");
@@ -2891,6 +3038,8 @@ void RenderShaderModal(EditorContext* editor) {
         
         // Close button (changes auto-saved continuously)
         if (ImGui::Button("Close", ImVec2(240, 0))) {
+            editor->shader_palette_picker_target = 0;
+            editor->shader_palette_picker_apply_pending = false;
             editor->shader_modal_open = false;
             editor->shader_modal_asset_mode = false;
             ImGui::CloseCurrentPopup();
@@ -2903,6 +3052,8 @@ void RenderShaderModal(EditorContext* editor) {
     } else {
         // If popup was closed, reset the flag
         if (editor->shader_modal_open) {
+            editor->shader_palette_picker_target = 0;
+            editor->shader_palette_picker_apply_pending = false;
             editor->shader_modal_open = false;
             editor->shader_modal_asset_mode = false;
         }
@@ -3380,6 +3531,113 @@ void RenderImageModal(EditorContext* editor) {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add/edit animation curve");
 
+        if (ImGui::CollapsingHeader("Reveal / Dissolve")) {
+            if (ImGui::Checkbox("Enabled##reveal", &cue->asset_fx.reveal.enabled)) {
+                if (cue->asset_fx.reveal.enabled && cue->asset_fx.reveal.progress == 0.0f && cue->asset_fx.reveal.type == rev::runtime::RevealEffectNone) {
+                    cue->asset_fx.reveal.progress = 1.0f;
+                    cue->asset_fx.reveal.type = rev::runtime::RevealEffectLinear;
+                    cue->asset_fx.reveal.softness = 0.02f;
+                    cue->asset_fx.reveal.scale = 8.0f;
+                    cue->asset_fx.reveal.density = 64.0f;
+                    cue->asset_fx.reveal.pixel_size = 8.0f;
+                }
+                AutoSave();
+            }
+            const char* reveal_types[] = {
+                "None", "Linear", "Scanline", "Pixel Dissolve", "Luminance", "Noise", "Mask Texture",
+                "Venetian Blinds", "Radial", "Clock", "Grid", "Checkerboard", "Block Dissolve",
+                "Hue", "Saturation", "RGB Channel", "Color Distance", "Alpha", "FBM", "Voronoi",
+                "Organic", "Burn", "Wave", "Spiral", "Expanding Rings", "Digital Glitch",
+                "Ordered Dither", "Procedural Mask", "Custom GLSL Mask"};
+            if (ImGui::Combo("Effect", &cue->asset_fx.reveal.type, reveal_types, _countof(reveal_types))) AutoSave();
+            if (ImGui::SliderFloat("Progress", &cue->asset_fx.reveal.progress, 0.0f, 1.0f)) AutoSave();
+            DrawCurveRecordButton(editor, &cue->asset_fx.reveal.curve_progress, "Reveal Progress", nullptr, "reveal_progress");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+##curve_reveal_progress")) {
+                if (cue->asset_fx.reveal.curve_progress < 0 && editor->project->curve_count < rev::runtime::kMaxCurves) {
+                    cue->asset_fx.reveal.curve_progress = editor->project->curve_count++;
+                    auto& curve = editor->project->curves[cue->asset_fx.reveal.curve_progress];
+                    curve = rev::curve::CreateCurve(16);
+                    rev::curve::AddPoint(curve, 0.0f, cue->asset_fx.reveal.progress);
+                    rev::curve::AddPoint(curve, 1.0f, cue->asset_fx.reveal.progress);
+                }
+                if (cue->asset_fx.reveal.curve_progress >= 0) {
+                    editor->editing_curve_index = cue->asset_fx.reveal.curve_progress;
+                    editor->editing_curve_cue_type = CueTypeImage;
+                    snprintf(editor->editing_curve_label, sizeof(editor->editing_curve_label), "Reveal Progress");
+                    editor->curve_editor_modal_request_open = true;
+                    AutoSave();
+                }
+            }
+            if (ImGui::Checkbox("Invert", &cue->asset_fx.reveal.invert)) AutoSave();
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectLinear || cue->asset_fx.reveal.type == rev::runtime::RevealEffectScanline) {
+                if (ImGui::SliderFloat("Angle", &cue->asset_fx.reveal.angle, -180.0f, 180.0f, "%.1f deg")) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectRadial ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectClock ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectSpiral ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectRings) {
+                if (ImGui::SliderFloat2("Origin", cue->asset_fx.reveal.origin, 0.0f, 1.0f)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type != rev::runtime::RevealEffectNone && ImGui::SliderFloat("Softness", &cue->asset_fx.reveal.softness, 0.0f, 0.25f)) AutoSave();
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectScanline || cue->asset_fx.reveal.type == rev::runtime::RevealEffectPixelDissolve) {
+                if (ImGui::SliderFloat("Density", &cue->asset_fx.reveal.density, 2.0f, 256.0f)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectNoise) {
+                if (ImGui::SliderFloat("Scale", &cue->asset_fx.reveal.scale, 1.0f, 256.0f)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectFbm ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectOrganic ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectBurn ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectWave ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectSpiral ||
+                cue->asset_fx.reveal.type == rev::runtime::RevealEffectRings) {
+                if (ImGui::SliderFloat("Frequency", &cue->asset_fx.reveal.frequency, 1.0f, 64.0f)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectPixelDissolve || cue->asset_fx.reveal.type == rev::runtime::RevealEffectNoise) {
+                if (ImGui::InputInt("Seed", &cue->asset_fx.reveal.seed)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectMaskTexture) {
+                if (ImGui::InputText("Mask asset", cue->asset_fx.reveal.mask_asset_key, sizeof(cue->asset_fx.reveal.mask_asset_key))) AutoSave();
+                ImGui::TextDisabled("Project asset filename (packed with the project)");
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectRgbChannel) {
+                const char* channels[] = {"Red", "Green", "Blue"};
+                if (ImGui::Combo("Channel", &cue->asset_fx.reveal.rgb_channel, channels, 3)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectColorDistance) {
+                if (ImGui::ColorEdit3("Target Color", cue->asset_fx.reveal.target_color)) AutoSave();
+                if (ImGui::SliderFloat("Color Tolerance", &cue->asset_fx.reveal.color_tolerance, 0.01f, 1.732f)) AutoSave();
+            }
+            if (cue->asset_fx.reveal.type == rev::runtime::RevealEffectBurn || cue->asset_fx.reveal.edge_width > 0.0f) {
+                if (ImGui::SliderFloat("Edge Width", &cue->asset_fx.reveal.edge_width, 0.0f, 0.25f)) AutoSave();
+                if (ImGui::ColorEdit4("Edge Color", cue->asset_fx.reveal.edge_color)) AutoSave();
+                if (ImGui::SliderFloat("Edge Intensity", &cue->asset_fx.reveal.edge_intensity, 0.0f, 4.0f)) AutoSave();
+                if (ImGui::Checkbox("Edge Glow", &cue->asset_fx.reveal.edge_glow)) AutoSave();
+            } else if (ImGui::SmallButton("Add Edge")) {
+                cue->asset_fx.reveal.edge_width = 0.03f;
+                AutoSave();
+            }
+            ImGui::SeparatorText("Presets");
+            if (ImGui::SmallButton("Soft Wipe")) {
+                cue->asset_fx.reveal.type=rev::runtime::RevealEffectLinear; cue->asset_fx.reveal.softness=.08f; cue->asset_fx.reveal.angle=0.0f; AutoSave();
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Film Burn")) {
+                cue->asset_fx.reveal.type=rev::runtime::RevealEffectBurn; cue->asset_fx.reveal.frequency=12.0f;
+                cue->asset_fx.reveal.edge_width=.045f; cue->asset_fx.reveal.edge_intensity=2.0f; cue->asset_fx.reveal.edge_glow=true; AutoSave();
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Digital Breakup")) {
+                cue->asset_fx.reveal.type=rev::runtime::RevealEffectDigitalGlitch; cue->asset_fx.reveal.density=90.0f;
+                cue->asset_fx.reveal.scale=70.0f; AutoSave();
+            }
+            if (ImGui::Button("Reset Reveal Defaults")) {
+                rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
+                AutoSave();
+            }
+        }
+
         const char* blend_modes[] = {"Alpha", "Add", "Multiply", "Screen"};
         if (ImGui::Combo("Blend", &cue->blend_mode, blend_modes, 4)) AutoSave();
         
@@ -3479,6 +3737,54 @@ void RenderImageModal(EditorContext* editor) {
             editor->image_modal_open = false;
         }
     }
+}
+
+bool DrawSharedAssetFxSection(EditorContext* editor, rev::runtime::AssetFxConfig* asset_fx,
+                              const char* id, int cue_type) {
+    if (!editor || !editor->project || !asset_fx) return false;
+    bool changed = false;
+    ImGui::PushID(id);
+    if (ImGui::CollapsingHeader("Asset FX / Reveal")) {
+        rev::runtime::RevealEffect& fx = asset_fx->reveal;
+        changed |= ImGui::Checkbox("Enabled", &fx.enabled);
+        const char* types[] = {"None","Linear","Scanline","Pixel Dissolve","Luminance","Noise","Mask Texture","Venetian Blinds","Radial","Clock","Grid","Checkerboard","Block Dissolve","Hue","Saturation","RGB Channel","Color Distance","Alpha","FBM","Voronoi","Organic","Burn","Wave","Spiral","Rings","Digital Glitch","Ordered Dither","Procedural","Custom GLSL"};
+        changed |= ImGui::Combo("Effect", &fx.type, types, (int)_countof(types));
+        changed |= ImGui::SliderFloat("Progress", &fx.progress, 0.0f, 1.0f);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Curve")) {
+            if (fx.curve_progress < 0 && editor->project->curve_count < rev::runtime::kMaxCurves) {
+                fx.curve_progress = editor->project->curve_count++;
+                rev::curve::Curve& curve = editor->project->curves[fx.curve_progress];
+                curve = rev::curve::CreateCurve(16);
+                rev::curve::AddPoint(curve, 0.0f, fx.progress);
+                rev::curve::AddPoint(curve, 1.0f, fx.progress);
+                changed = true;
+            }
+            if (fx.curve_progress >= 0) {
+                editor->editing_curve_index = fx.curve_progress;
+                editor->editing_curve_cue_type = cue_type;
+                snprintf(editor->editing_curve_label, sizeof(editor->editing_curve_label), "Asset FX Reveal Progress");
+                editor->curve_editor_modal_request_open = true;
+            }
+        }
+        changed |= ImGui::Checkbox("Invert", &fx.invert);
+        changed |= ImGui::SliderFloat("Softness", &fx.softness, 0.0f, 0.25f);
+        if (fx.type==rev::runtime::RevealEffectLinear || fx.type==rev::runtime::RevealEffectScanline || fx.type==rev::runtime::RevealEffectVenetianBlinds)
+            changed |= ImGui::SliderFloat("Angle", &fx.angle, -180.0f, 180.0f);
+        if (fx.type==rev::runtime::RevealEffectRadial || fx.type==rev::runtime::RevealEffectClock || fx.type==rev::runtime::RevealEffectSpiral || fx.type==rev::runtime::RevealEffectRings)
+            changed |= ImGui::SliderFloat2("Origin", fx.origin, 0.0f, 1.0f);
+        if (fx.type>=rev::runtime::RevealEffectFbm && fx.type<=rev::runtime::RevealEffectRings)
+            changed |= ImGui::SliderFloat("Frequency", &fx.frequency, 1.0f, 64.0f);
+        changed |= ImGui::SliderFloat("Edge Width", &fx.edge_width, 0.0f, 0.25f);
+        if (fx.edge_width > 0.0f) {
+            changed |= ImGui::ColorEdit4("Edge Color", fx.edge_color);
+            changed |= ImGui::SliderFloat("Edge Intensity", &fx.edge_intensity, 0.0f, 4.0f);
+            changed |= ImGui::Checkbox("Edge Glow", &fx.edge_glow);
+        }
+        if (ImGui::Button("Reset")) { rev::runtime::InitializeAssetFxConfig(asset_fx); changed = true; }
+    }
+    ImGui::PopID();
+    return changed;
 }
 
 void RenderAnimatedSpriteModal(EditorContext* editor) {
@@ -3707,6 +4013,8 @@ void RenderAnimatedSpriteModal(EditorContext* editor) {
         if (ImGui::InputFloat("Start", &cue->cue_start, 0.1f, 1.0f)) AutoSave();
         if (ImGui::InputFloat("End", &cue->cue_end, 0.1f, 1.0f)) AutoSave();
 
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "animated_sprite_fx", CueTypeAnimatedSprite)) AutoSave();
+
         ImGui::Separator();
         if (ImGui::Button("Close", ImVec2(240, 0))) {
             editor->animated_sprite_modal_open = false;
@@ -3733,6 +4041,7 @@ void RenderTextModal(EditorContext* editor) {
     
     // Keep preview readable while this modal is open by disabling dim background.
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 0.0f), ImVec2(620.0f, FLT_MAX));
     bool text_popup_open = ImGui::BeginPopupModal("Text Settings", NULL, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PopStyleColor();
 
@@ -3889,6 +4198,7 @@ void RenderTextModal(EditorContext* editor) {
         // Color
         ImGui::Text("Color:");
         if (ImGui::ColorEdit3("##textcolor", &cue->color.r)) AutoSave();
+        if (DrawTextColorAnimationControls(&cue->color_animation, &cue->color, "text_color_animation")) AutoSave();
         
         // Individual curve buttons for RGB
         ImGui::Text("Color Curves:");
@@ -4325,6 +4635,8 @@ void RenderTextModal(EditorContext* editor) {
                 }
             }
         }
+
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "text_fx", CueTypeText)) AutoSave();
         
         ImGui::Separator();
         
@@ -4352,6 +4664,7 @@ void RenderScrollTextModal(EditorContext* editor) {
     }
 
     ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 0.0f), ImVec2(620.0f, FLT_MAX));
     bool scroll_popup_open = ImGui::BeginPopupModal("Scroll Text Settings", NULL, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PopStyleColor();
 
@@ -4564,6 +4877,7 @@ void RenderScrollTextModal(EditorContext* editor) {
         if (ImGui::SliderFloat("Spacing", &cue->spacing, 0.6f, 3.0f)) AutoSave();
         if (ImGui::SliderFloat("Slant", &cue->slant_deg, -35.0f, 35.0f)) AutoSave();
         if (ImGui::ColorEdit3("Color", &cue->color.r)) AutoSave();
+        if (DrawTextColorAnimationControls(&cue->color_animation, &cue->color, "scroll_color_animation")) AutoSave();
         ImGui::Text("Color Curves:");
         ImGui::Text("R:");
         ShowCurveQuickButton("+##curve_scroll_r", &cue->curve_color_r, cue->color.r, "Scroll Color R");
@@ -4648,6 +4962,7 @@ void RenderScrollTextModal(EditorContext* editor) {
             }
         }
 
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "scroll_text_fx", CueTypeScrollText)) AutoSave();
         ImGui::Separator();
         if (ImGui::Button("Close", ImVec2(240, 0))) {
             editor->scroll_text_modal_open = false;
@@ -5614,6 +5929,8 @@ void RenderMeshModal(EditorContext* editor) {
             }
         }
         
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "mesh_fx", CueTypeMesh)) AutoSave();
+
         ImGui::Separator();
         // Close button (changes auto-saved continuously)
         if (ImGui::Button("Close", ImVec2(240, 0))) {
@@ -5769,6 +6086,8 @@ void RenderPixelModal(EditorContext* editor) {
         ImGui::Separator();
         if (ImGui::InputFloat("Start", &cue->cue_start)) AutoSave();
         if (ImGui::InputFloat("End", &cue->cue_end)) AutoSave();
+
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "pixel_fx", CueTypePixel)) AutoSave();
 
         if (ImGui::Button("Close", ImVec2(240, 0))) {
             editor->pixel_modal_open = false;
@@ -6013,6 +6332,7 @@ void RenderPixelEmitterModal(EditorContext* editor) {
         if (ImGui::InputFloat("Start", &cue->cue_start)) AutoSave();
         if (ImGui::InputFloat("End", &cue->cue_end)) AutoSave();
 
+        if (DrawSharedAssetFxSection(editor, &cue->asset_fx, "pixel_emitter_fx", CueTypePixelEmitter)) AutoSave();
         ImGui::Separator();
         if (ImGui::Button("Close", ImVec2(240, 0))) {
             editor->pixel_emitter_modal_open = false;
@@ -6036,6 +6356,7 @@ void RenderShaderTextModal(EditorContext* editor) {
         editor->shader_text_modal_request_open = false;
         editor->shader_text_modal_open = true;
     }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 0.0f), ImVec2(620.0f, FLT_MAX));
     if (ImGui::BeginPopupModal("Shader Text Cue", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ShaderTextCue& cue = editor->editing_shader_text;
         bool changed = false;
@@ -6072,6 +6393,7 @@ void RenderShaderTextModal(EditorContext* editor) {
         changed |= ImGui::SliderFloat("Height (px)", &cue.size, 7.0f, 280.0f);
         ShowCurveButton("+##shader_text_size", &cue.curve_size, &actual.curve_size, cue.size, "Shader Text Height");
         changed |= ImGui::ColorEdit3("Color", &cue.color.r);
+        changed |= DrawTextColorAnimationControls(&cue.color_animation, &cue.color, "shader_text_color_animation");
         ShowCurveButton("R curve##shader_text_r", &cue.curve_color_r, &actual.curve_color_r, cue.color.r, "Shader Text Color R");
         ShowCurveButton("G curve##shader_text_g", &cue.curve_color_g, &actual.curve_color_g, cue.color.g, "Shader Text Color G");
         ShowCurveButton("B curve##shader_text_b", &cue.curve_color_b, &actual.curve_color_b, cue.color.b, "Shader Text Color B");
@@ -6097,6 +6419,7 @@ void RenderShaderTextModal(EditorContext* editor) {
         changed |= ImGui::SliderInt("Layer", &cue.layer_order, -10, 10);
         const char* blends[] = {"Alpha", "Additive", "Multiply", "Screen"};
         changed |= ImGui::Combo("Blend", &cue.blend_mode, blends, 4);
+        changed |= DrawSharedAssetFxSection(editor, &cue.asset_fx, "shader_text_fx", CueTypeShaderText);
         if (changed) {
             scene->shader_text_cues[editor->selected_cue_index] = cue;
             editor->project->modified = true;

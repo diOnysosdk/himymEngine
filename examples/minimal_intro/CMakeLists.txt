@@ -19,6 +19,9 @@ target_link_libraries(minimal_intro PRIVATE
 )
 
 target_compile_definitions(minimal_intro PRIVATE REV_GLTF_AVAILABLE)
+if(HIMYM_3D_PIPELINE STREQUAL "HIGH_DETAIL")
+    target_compile_definitions(minimal_intro PRIVATE HIMYM_HIGH_DETAIL_RENDER)
+endif()
 
 if(MSVC)
     set_target_properties(minimal_intro PROPERTIES
@@ -81,6 +84,9 @@ target_compile_definitions(minimal_intro_packed PRIVATE
     HIMYM_PACKED_ASSETS
     "HIMYM_PACKED_DIAGNOSTICS=$<BOOL:${HIMYM_PACKED_DIAGNOSTICS}>"
 )
+if(HIMYM_3D_PIPELINE STREQUAL "HIGH_DETAIL")
+    target_compile_definitions(minimal_intro_packed PRIVATE HIMYM_HIGH_DETAIL_RENDER)
+endif()
 if(HIMYM_PACKED_USE_GLTF)
     target_compile_definitions(minimal_intro_packed PRIVATE REV_GLTF_AVAILABLE)
 endif()

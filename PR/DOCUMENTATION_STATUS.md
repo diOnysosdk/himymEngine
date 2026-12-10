@@ -27,6 +27,7 @@ These are the preferred documentation entry points. They can still drift, so ver
 | `context/CODE_STYLE.md` | Current coding, build-profile, and completion rules. |
 | `guides/EDITOR_GUIDE.md` | Current C++/ImGui editor workflow. |
 | `guides/SHADER_GUIDE.md` | Current preset, built-in GLSL source editor, GLSL 330, Shadertoy, multipass, feedback, texture, and audio-channel authoring workflow. |
+| `guides/REVEAL_DISSOLVE_GUIDE.md` | Current Universal Asset FX container contract and its first Reveal/Dissolve processor, including MVP IDs, uniforms, persistence, packing, editor behavior, and limitations. |
 | `guides/BLENDER_GLTF_GUIDE.md` | Current Blender 5.2/glTF axis and compact procedural-material contract. |
 | `CURVES_RUNTIME_USAGE.md` | Current curve consumption patterns. |
 

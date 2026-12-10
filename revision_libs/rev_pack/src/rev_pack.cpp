@@ -748,6 +748,30 @@ PackResult PackAssets(const char* cues_path,
     int shader_cue_index = 0;
     shader_ids[0] = true; // Runtime fallback when a project has no shader cue.
     char line[8192];
+    bool environment_enabled = false;
+    char environment_key[128] = {};
+    char environment_path[512] = {};
+
+    auto CollectRevealMaskAsset = [&](const char* cue_line, const char* base_asset_path) {
+        if (!cue_line || !base_asset_path || !base_asset_path[0] || ref_count >= kMaxAssets) return;
+        const char* reveal = strstr(cue_line, "|reveal:");
+        if (!reveal) return;
+        const char* mask = reveal;
+        for (int field = 0; field < 11 && mask; ++field) mask = strchr(mask + 1, ',');
+        if (!mask || !mask[1] || mask[1] == '-' || mask[1] == '|') return;
+        features.image = true;
+        ++mask;
+        size_t length = strcspn(mask, "|\r\n");
+        if (length >= sizeof(refs[ref_count].key)) length = sizeof(refs[ref_count].key) - 1;
+        strncpy_s(refs[ref_count].key, mask, length);
+        strncpy_s(refs[ref_count].path, base_asset_path, _TRUNCATE);
+        char* slash = strrchr(refs[ref_count].path, '/');
+        char* backslash = strrchr(refs[ref_count].path, '\\');
+        if (backslash && (!slash || backslash > slash)) slash = backslash;
+        if (slash) strcpy_s(slash + 1, sizeof(refs[ref_count].path) - (size_t)(slash + 1 - refs[ref_count].path), refs[ref_count].key);
+        else strncpy_s(refs[ref_count].path, refs[ref_count].key, _TRUNCATE);
+        ++ref_count;
+    };
 
     while (fgets(line, sizeof(line), cues)) {
         char* s = line;
@@ -777,6 +801,22 @@ PackResult PackAssets(const char* cues_path,
         if (strstr(s, "[scene_menus]")) { in_scene_menu = true; continue; }
         if (s[0] == '[') { in_shader = false; in_post_effect = false; in_scene_post_effect = false; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (s[0] == '#' || s[0] == '\r' || s[0] == '\n' || s[0] == '\0') continue;
+
+        int environment_flag = 0;
+        if (sscanf_s(s, "environment_enabled=%d", &environment_flag) == 1) {
+            environment_enabled = environment_flag != 0;
+            continue;
+        }
+        if (strncmp(s, "environment_asset_key=", 22) == 0) {
+            strncpy_s(environment_key, sizeof(environment_key), s + 22, _TRUNCATE);
+            environment_key[strcspn(environment_key, "\r\n")] = '\0';
+            continue;
+        }
+        if (strncmp(s, "environment_asset_path=", 23) == 0) {
+            strncpy_s(environment_path, sizeof(environment_path), s + 23, _TRUNCATE);
+            environment_path[strcspn(environment_path, "\r\n")] = '\0';
+            continue;
+        }
 
         if (in_shader_pipeline_cue) {
             int shader_cue = -1, pipeline = -1;
@@ -841,8 +881,31 @@ PackResult PackAssets(const char* cues_path,
         if (in_pixel) CollectAssetEffectsAndShaderIds(s, 24, post_effect_ids, shader_ids);
 
         if ((in_image || in_music) && ref_count < kMaxAssets) {
-            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path))
+            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path)) {
+                char image_path[512] = {};
+                strncpy_s(image_path, refs[ref_count].path, _TRUNCATE);
                 ref_count++;
+                if (in_image && ref_count < kMaxAssets) {
+                    const char* reveal = strstr(s, "|reveal:");
+                    if (reveal) {
+                        const char* mask = reveal;
+                        for (int field = 0; field < 11 && mask; ++field) mask = strchr(mask + 1, ',');
+                        if (mask && mask[1] && mask[1] != '-' && mask[1] != '|') {
+                            ++mask;
+                            size_t length = strcspn(mask, "|\r\n");
+                            if (length >= sizeof(refs[ref_count].key)) length = sizeof(refs[ref_count].key) - 1;
+                            strncpy_s(refs[ref_count].key, mask, length);
+                            strncpy_s(refs[ref_count].path, image_path, _TRUNCATE);
+                            char* slash = strrchr(refs[ref_count].path, '/');
+                            char* backslash = strrchr(refs[ref_count].path, '\\');
+                            if (backslash && (!slash || backslash > slash)) slash = backslash;
+                            if (slash) strcpy_s(slash + 1, sizeof(refs[ref_count].path) - (size_t)(slash + 1 - refs[ref_count].path), refs[ref_count].key);
+                            else strncpy_s(refs[ref_count].path, refs[ref_count].key, _TRUNCATE);
+                            ref_count++;
+                        }
+                    }
+                }
+            }
         } else if (in_mesh && ref_count < kMaxAssets) {
             if (ParseMeshAssetLine(s, refs[ref_count].key, refs[ref_count].path))
                 ref_count++;
@@ -869,9 +932,14 @@ PackResult PackAssets(const char* cues_path,
             for (int i = 0; i < parsed_count && ref_count < kMaxAssets; ++i) {
                 refs[ref_count++] = parsed[i];
             }
+            if (parsed_count > 0) CollectRevealMaskAsset(s, parsed[0].path);
         } else if (in_pixel && ref_count < kMaxAssets) {
-            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path))
+            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path)) {
+                char pixel_path[512] = {};
+                strncpy_s(pixel_path, refs[ref_count].path, _TRUNCATE);
                 ref_count++;
+                CollectRevealMaskAsset(s, pixel_path);
+            }
         } else if (in_pixel_emitter && ref_count < kMaxAssets) {
             char key[128] = {}, path[512] = {};
             if (ParseAssetLine(s, key, path)) {
@@ -896,6 +964,11 @@ PackResult PackAssets(const char* cues_path,
                 ref_count++;
             }
         }
+    }
+    if (environment_enabled && environment_key[0] && environment_path[0] && ref_count < kMaxAssets) {
+        strncpy_s(refs[ref_count].key, environment_key, _TRUNCATE);
+        strncpy_s(refs[ref_count].path, environment_path, _TRUNCATE);
+        ++ref_count;
     }
     fclose(cues);
     result.total = ref_count;

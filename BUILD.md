@@ -31,6 +31,34 @@ Use `GENERAL` for editor and normal demo releases. Use `INTRO` only for a
 measured size-limited runtime; it disables stack protection, RTTI, and C++
 exception unwinding and therefore requires the complete packed validation run.
 
+### Optional high-detail 3D pipeline
+
+The default `COMPACT` pipeline keeps 8-bit render targets and 1024x1024 shadow
+maps for size-sensitive intros. Normal x64 builds can opt into half-float HDR
+scene, post-process, layer, and history targets plus 4096x4096 shadow maps:
+
+```powershell
+cmake -S . -B build-high -DHIMYM_3D_PIPELINE=HIGH_DETAIL
+cmake --build build-high --config Release --target editor_app minimal_intro minimal_intro_packed
+```
+
+This makes the existing HDR, ACES tone-mapping, and bloom effects operate on
+unclipped lighting values. Pipeline selection is compile-time and project-wide;
+it does not alter cue files or packed manifests. Crinkler competition builds
+remain `COMPACT` and configuration rejects `HIGH_DETAIL` in a Crinkler tree.
+The high-detail mesh shader also replaces the compact constant ambient term
+with roughness-aware hemispherical diffuse/specular environment lighting and
+uses 5x5 PCF filtering with the larger shadow map. Project settings may enable
+a Radiance RGBE (`.hdr`) equirectangular environment with an asset key/path,
+intensity, and rotation. File playback decodes the path while packed playback
+decodes the same asset from embedded memory; either path falls back to the
+procedural environment if loading fails. Compact and Crinkler rendering do not
+sample the authored environment. High-detail upload generates a floating-point
+mip chain: rough materials sample blurrier levels, glossy materials sample the
+sharp environment, and an analytic split-sum BRDF approximation shapes the
+specular response. When enabled, the same rotated environment can be drawn as
+the scene background using its independently authored exposure.
+
 ### Debug Build
 ```powershell
 cmake --build build --config Debug

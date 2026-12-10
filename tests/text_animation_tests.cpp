@@ -209,6 +209,77 @@ int main()
                         NearlyEqual(state.position_offset_y, repeat.position_offset_y),
                     "jitter is deterministic for the same timeline and glyph");
 
+    TextColorAnimation color_animation = {};
+    InitializeTextColorAnimation(&color_animation);
+    passed &= Check(color_animation.enabled == 0 &&
+                        color_animation.waveform == TextColorWaveSine &&
+                        NearlyEqual(color_animation.amount, 1.0f),
+                    "text color animation defaults are disabled and usable");
+    color_animation.enabled = 1;
+    color_animation.waveform = TextColorWaveSine;
+    color_animation.speed = 0.0f;
+    color_animation.spatial_cycles = 1.0f;
+    passed &= Check(NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.0f, 0.0f), 0.5f) &&
+                        NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.0f, 0.25f), 1.0f),
+                    "sine text color sweep follows glyph position");
+    color_animation.spatial_direction = 1;
+    passed &= Check(NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.0f, 0.25f), 0.0f),
+                    "reverse spatial direction reverses the color sweep");
+    color_animation.spatial_direction = 3;
+    passed &= Check(NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.0f, 0.25f), 0.0f),
+                    "bottom-to-top direction reverses the vertical color sweep");
+    color_animation.spatial_direction = 0;
+    color_animation.time_direction = TextColorReverse;
+    color_animation.speed = 1.0f;
+    passed &= Check(NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.25f, 0.0f), 0.0f),
+                    "reverse time direction reverses color cycling");
+    color_animation.time_direction = TextColorForward;
+    color_animation.waveform = TextColorWaveLinear;
+    color_animation.speed = 0.0f;
+    color_animation.color_b = {0.0f, 0.5f, 1.0f};
+    color_animation.stop_count = 0;
+    ColorRGB animated_color = EvaluateTextAnimatedColor(
+        &color_animation, ColorRGB{1.0f, 0.0f, 0.0f}, 0.0f, 0.5f);
+    passed &= Check(NearlyEqual(animated_color.r, 0.5f) &&
+                        NearlyEqual(animated_color.g, 0.25f) &&
+                        NearlyEqual(animated_color.b, 0.5f),
+                    "text color animation blends between authored colors");
+    color_animation.stop_count = 3;
+    color_animation.stop_positions[0] = 0.0f;
+    color_animation.stop_positions[1] = 0.5f;
+    color_animation.stop_positions[2] = 1.0f;
+    color_animation.stop_colors[0] = {1.0f, 0.0f, 0.0f};
+    color_animation.stop_colors[1] = {0.0f, 1.0f, 0.0f};
+    color_animation.stop_colors[2] = {0.0f, 0.0f, 1.0f};
+    animated_color = EvaluateTextAnimatedColor(
+        &color_animation, ColorRGB{0.0f, 0.0f, 0.0f}, 0.0f, 0.5f);
+    passed &= Check(NearlyEqual(animated_color.r, 0.0f) &&
+                        NearlyEqual(animated_color.g, 1.0f) &&
+                        NearlyEqual(animated_color.b, 0.0f),
+                    "text color gradient samples authored middle stops");
+    color_animation.playback_mode = TextColorPingPong;
+    color_animation.waveform = TextColorWaveLinear;
+    color_animation.speed = 1.0f;
+    color_animation.spatial_cycles = 0.0f;
+    passed &= Check(NearlyEqual(EvaluateTextColorAnimation(&color_animation, 0.25f, 0.0f), 0.25f) &&
+                        NearlyEqual(EvaluateTextColorAnimation(&color_animation, 1.75f, 0.0f), 0.25f),
+                    "text color ping-pong reverses alternate cycles");
+
+    const unsigned char hdr_fixture[] = {
+        '#','?','R','A','D','I','A','N','C','E','\n',
+        'F','O','R','M','A','T','=','3','2','-','b','i','t','_','r','l','e','_','r','g','b','e','\n','\n',
+        '-','Y',' ','1',' ','+','X',' ','8','\n',
+        2,2,0,8, 136,128, 136,64, 136,32, 136,129
+    };
+    HdrImage hdr_image = {};
+    passed &= Check(DecodeRadianceHdr(hdr_fixture, sizeof(hdr_fixture), &hdr_image) &&
+                        hdr_image.width == 8 && hdr_image.height == 1 &&
+                        NearlyEqual(hdr_image.pixels[0], 1.0f) &&
+                        NearlyEqual(hdr_image.pixels[1], 0.5f) &&
+                        NearlyEqual(hdr_image.pixels[2], 0.25f),
+                    "Radiance RGBE memory decoder preserves linear HDR values");
+    FreeHdrImage(&hdr_image);
+
     if (!passed) return 1;
     printf("[text_animation_tests] PASS\n");
     return 0;

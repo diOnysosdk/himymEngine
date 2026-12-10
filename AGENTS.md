@@ -154,3 +154,21 @@ Use file/line references. Avoid purely stylistic findings without concrete risk.
 Use `$himym-codebase-map`, `$himym-runtime`, `$himym-editor`, `$himym-shader-graphics`, `$himym-build-validation`, and `$himym-director` when applicable.
 
 Custom agents in `.codex/agents/` support explicitly requested subagent work. Parallelize bounded read-only exploration/review/validation when requested; serialize overlapping editor/runtime contract edits.
+
+## Semantic context protocol (SCP/1.0)
+
+Use `.ai/context.md` as the compact architecture index and `.ai/state.md` as
+the active-task checkpoint. Source code and CMake remain authoritative.
+
+- Read only the relevant `M:` entries, then verify affected `F:` and `SYM:`
+  against the current worktree before acting.
+- Use `G C M F SYM D I S A Δ E V U N REF` records for compact persistent
+  context. Keep exact identifiers, paths, constraints, errors, and commands
+  uncompressed whenever shortening them could reduce accuracy.
+- Update `.ai/context.md` only for architecture or durable-contract changes.
+  If Git changes touch an indexed file, invalidate and refresh only the affected
+  entries.
+- Replace `.ai/state.md` at meaningful checkpoints; retain only the current
+  goal, active state, unresolved issues/questions, verification, and next action.
+- Prefer references and deltas over copied source, repeated exploration, or
+  narrative logs. Do not treat cached context as verification.

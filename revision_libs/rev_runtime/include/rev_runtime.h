@@ -133,7 +133,26 @@ struct TriggerTrack {
 // ------------------------------------------------------------------
 struct ColorRGB {
     float r, g, b;
+    float& operator[](int index) { return (&r)[index]; }
+    const float& operator[](int index) const { return (&r)[index]; }
 };
+
+struct NoiseSettings {
+    int enabled;
+    int type;
+    float scale;
+    float strength;
+    float octaves;
+    float lacunarity;
+    float gain;
+    float warp;
+    float speed_x;
+    float speed_y;
+    float seed;
+    float contrast;
+};
+
+struct NoiseTextureSettings { char paths[4][512]; };
 
 struct LayerPostEffect {
     int type;
@@ -199,6 +218,104 @@ struct AssetShader {
 // Cue structs (single source of truth for editor + runtime)
 // ------------------------------------------------------------------
 
+enum RevealEffectType {
+    RevealEffectNone = 0,
+    RevealEffectLinear = 1,
+    RevealEffectScanline = 2,
+    RevealEffectPixelDissolve = 3,
+    RevealEffectLuminance = 4,
+    RevealEffectNoise = 5,
+    RevealEffectMaskTexture = 6,
+    RevealEffectVenetianBlinds = 7,
+    RevealEffectRadial = 8,
+    RevealEffectClock = 9,
+    RevealEffectGrid = 10,
+    RevealEffectCheckerboard = 11,
+    RevealEffectBlockDissolve = 12,
+    RevealEffectHue = 13,
+    RevealEffectSaturation = 14,
+    RevealEffectRgbChannel = 15,
+    RevealEffectColorDistance = 16,
+    RevealEffectAlpha = 17,
+    RevealEffectFbm = 18,
+    RevealEffectVoronoi = 19,
+    RevealEffectOrganic = 20,
+    RevealEffectBurn = 21,
+    RevealEffectWave = 22,
+    RevealEffectSpiral = 23,
+    RevealEffectRings = 24,
+    RevealEffectDigitalGlitch = 25,
+    RevealEffectOrderedDither = 26,
+    RevealEffectProcedural = 27,
+    RevealEffectCustomGlsl = 28,
+    RevealEffectCount = 29
+};
+
+// Reusable reveal/dissolve contract. Texture-backed cues can apply this in
+// their existing fragment shader; future rendered cues may apply the same
+// normalized mask contract to an intermediate render target.
+struct RevealEffect {
+    bool enabled;
+    int type;
+    float progress;
+    bool invert;
+    float angle;
+    float origin[2];
+    float softness;
+    float scale;
+    float density;
+    float frequency;
+    int seed;
+    float pixel_size;
+    float edge_width;
+    float edge_color[4];
+    float edge_intensity;
+    bool edge_glow;
+    float target_color[3];
+    float color_tolerance;
+    int direction;
+    int coordinate_space;
+    int rgb_channel;
+    int procedural_id;
+    int custom_glsl_id;
+    char mask_asset_key[64];
+    char mask_asset_path[512];
+    int curve_progress;
+};
+
+// Universal per-asset FX container. Reveal/dissolve is the first processor;
+// later GPU processors are added here once and consumed by participating
+// render paths without changing their authored semantics.
+struct AssetFxConfig {
+    RevealEffect reveal;
+};
+
+struct ShaderCue {
+    int shader_scene_id;
+    int shader_pipeline_index;
+    char shader_name[64];
+    ColorRGB palette_low, palette_mid, palette_high;
+    float speed, intensity, warp;
+    float exposure_base, exposure_ramp, fade_base, fade_ramp;
+    float position_x, position_y, position_z;
+    float rotation_x, rotation_y, rotation_z;
+    float motion_x, motion_y, motion_z;
+    NoiseSettings noise;
+    NoiseTextureSettings noise_textures;
+    float cue_start, cue_end, fade_in, fade_out;
+    int layer_role;
+    float opacity;
+    int blend_mode, layer_order;
+    int curve_speed, curve_intensity, curve_warp, curve_exposure, curve_fade;
+    int curve_palette_low_r, curve_palette_low_g, curve_palette_low_b;
+    int curve_palette_mid_r, curve_palette_mid_g, curve_palette_mid_b;
+    int curve_palette_high_r, curve_palette_high_g, curve_palette_high_b;
+    int curve_opacity, curve_exposure_ramp, curve_fade_ramp;
+    AssetFxConfig asset_fx;
+};
+
+void InitializeAssetFxConfig(AssetFxConfig* config);
+
 // Image overlay cue
 struct ImageCue {
     char  asset_key[64];    // Logical name (used by editor to look up path)
@@ -223,6 +340,8 @@ struct ImageCue {
     int   curve_scale;
     int   curve_rotation;
     int   curve_opacity;
+
+    AssetFxConfig asset_fx;
 
     int post_effect_count;
     LayerPostEffect post_effects[kMaxLayerPostEffects];
@@ -260,6 +379,8 @@ struct AnimatedSpriteCue {
     int   curve_opacity;
     int   curve_frame;
 
+    AssetFxConfig asset_fx;
+
     int post_effect_count;
     LayerPostEffect post_effects[kMaxLayerPostEffects];
     int shader_count;
@@ -292,6 +413,8 @@ struct PixelCue {
     int curve_opacity;
     int curve_frame;
     int curve_palette_offset;
+
+    AssetFxConfig asset_fx;
 
     int post_effect_count;
     LayerPostEffect post_effects[kMaxLayerPostEffects];
@@ -357,6 +480,8 @@ struct PixelEmitterCue {
     int curve_lifetime_max;
     int curve_scale_min;
     int curve_scale_max;
+
+    AssetFxConfig asset_fx;
 
     int post_effect_count;
     LayerPostEffect post_effects[kMaxLayerPostEffects];
@@ -489,6 +614,45 @@ struct TextAnimationConfig {
     TextModifierConfig modifiers[kMaxTextAnimationModifiers];
 };
 
+// Shared, texture-free color animation for all text cue families.
+// Disabled by default so older projects preserve their authored base color.
+enum TextColorWaveform {
+    TextColorWaveLinear = 0,
+    TextColorWaveSine = 1,
+    TextColorWaveCosine = 2,
+    TextColorWaveTriangle = 3,
+    TextColorWaveSaw = 4,
+};
+
+enum TextColorDirection {
+    TextColorForward = 0,
+    TextColorReverse = 1,
+};
+
+enum TextColorPlaybackMode {
+    TextColorClamp = 0,
+    TextColorLoop = 1,
+    TextColorPingPong = 2,
+};
+
+constexpr int kMaxTextColorStops = 8;
+
+struct TextColorAnimation {
+    int enabled;
+    ColorRGB color_b;
+    int waveform;
+    int time_direction;
+    int spatial_direction; // 0=left->right, 1=right->left, 2=top->bottom, 3=bottom->top
+    float speed;           // Temporal cycles per second
+    float spatial_cycles;  // Cycles across the complete text run
+    float phase;           // Cycle offset [0..1]
+    float amount;          // Blend strength [0..1]
+    int playback_mode;     // TextColorPlaybackMode
+    int stop_count;
+    float stop_positions[kMaxTextColorStops];
+    ColorRGB stop_colors[kMaxTextColorStops];
+};
+
 struct GlyphAnimationState {
     float position_offset_x;
     float position_offset_y;
@@ -519,6 +683,7 @@ struct TextCue {
     float    rotation;      // Rotation in degrees around each glyph centre
     int      alignment;     // TextAlignment; legacy/default behavior is center
     ColorRGB color;
+    TextColorAnimation color_animation;
     int      effect_type;   // 0=none 1=fade_in_out 2=scroll 3=line_by_line 4=typewriter 5=sandstorm
     float    cue_start;
     float    cue_end;
@@ -537,6 +702,8 @@ struct TextCue {
     int      curve_color_r;
     int      curve_color_g;
     int      curve_color_b;
+
+    AssetFxConfig asset_fx;
 
     // 0 = auto (bake static effects only), 1 = force baked sprite
     int      bake_mode;
@@ -564,6 +731,7 @@ struct ScrollTextCue {
     float    size;          // Font size in pixels
     float    rotation;      // Rotation in degrees around each glyph centre
     ColorRGB color;
+    TextColorAnimation color_animation;
 
     // Timing and layering
     float    cue_start;
@@ -611,6 +779,8 @@ struct ScrollTextCue {
     int      curve_jitter_amp;
     int      curve_jitter_freq;
 
+    AssetFxConfig asset_fx;
+
     // 0 = auto (dynamic), 1 = force baked sprite
     int      bake_mode;
 
@@ -641,6 +811,7 @@ struct ShaderTextCue {
     float    x, y;          // Anchor in normalized screen space [0..1]
     float    size;          // Glyph height in pixels
     ColorRGB color;
+    TextColorAnimation color_animation;
     float    opacity;
     int      mode;          // 0=static, 1=horizontal scroll
     int      alignment;     // 0=left, 1=center, 2=right (static mode)
@@ -663,6 +834,8 @@ struct ShaderTextCue {
     int      curve_opacity;
     int      curve_speed;
     int      curve_spacing;
+
+    AssetFxConfig asset_fx;
 };
 
 // Scene navigation metadata. These rows remain code-only in packed builds.
@@ -759,7 +932,32 @@ struct MeshCue {
     int   curve_metallic;
     int   curve_roughness;
     int   curve_fov;
+    AssetFxConfig asset_fx;
 };
+
+// Project-wide authored environment. Compact builds ignore this contract;
+// high-detail builds use it and fall back deterministically when unavailable.
+struct EnvironmentSettings {
+    int enabled;
+    char asset_key[128];
+    char asset_path[512];
+    float intensity;
+    float rotation_degrees;
+    int background_visible;
+    float background_exposure;
+};
+
+void InitializeEnvironmentSettings(EnvironmentSettings* settings);
+
+struct HdrImage {
+    float* pixels;
+    int width;
+    int height;
+};
+
+bool DecodeRadianceHdr(const unsigned char* data, size_t size, HdrImage* image);
+bool LoadRadianceHdr(const char* path, HdrImage* image);
+void FreeHdrImage(HdrImage* image);
 
 // ------------------------------------------------------------------
 // Texture handles
@@ -814,6 +1012,13 @@ float ComputePostFadeIntensity(float maximum_intensity, float time,
 // Build per-frame text content and transform modifiers for advanced text effects.
 // Returns false when no visible text should be drawn for this frame.
 bool BuildTextEffectFrame(const TextCue* cue, float time, TextEffectFrame* out);
+
+void InitializeTextColorAnimation(TextColorAnimation* animation);
+float EvaluateTextColorAnimation(const TextColorAnimation* animation, float local_time,
+                                 float spatial_position);
+ColorRGB EvaluateTextAnimatedColor(const TextColorAnimation* animation,
+                                   const ColorRGB& color_a, float local_time,
+                                   float spatial_position);
 
 float ApplyTextEasing(float progress, int easing);
 float GetTextElementOrder(unsigned int element_index, unsigned int element_count,

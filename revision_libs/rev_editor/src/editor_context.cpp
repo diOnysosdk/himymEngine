@@ -201,6 +201,48 @@ struct EditorNoiseTextureCacheEntry {
 
 static EditorNoiseTextureCacheEntry g_noise_texture_cache[32] = {};
 
+struct EditorImageTextureCacheEntry {
+    char path[512];
+    rev::runtime::ImageTexture image;
+};
+
+static EditorImageTextureCacheEntry g_image_texture_cache[256] = {};
+
+static bool GetEditorImageTexture(const char* path, rev::runtime::ImageTexture* image,
+                                  bool* cached) {
+    if (!path || !path[0] || !image || !cached) return false;
+    for (EditorImageTextureCacheEntry& entry : g_image_texture_cache) {
+        if (entry.image.texture_id != 0 && strcmp(entry.path, path) == 0) {
+            *image = entry.image;
+            *cached = true;
+            return true;
+        }
+    }
+
+    rev::runtime::ImageTexture loaded = {};
+    if (!rev::runtime::LoadImageTexture(path, &loaded) || loaded.texture_id == 0) return false;
+    for (EditorImageTextureCacheEntry& entry : g_image_texture_cache) {
+        if (entry.image.texture_id == 0) {
+            strncpy_s(entry.path, path, _TRUNCATE);
+            entry.image = loaded;
+            *image = loaded;
+            *cached = true;
+            return true;
+        }
+    }
+
+    *image = loaded;
+    *cached = false;
+    return true;
+}
+
+static void ClearEditorImageTextureCache() {
+    for (EditorImageTextureCacheEntry& entry : g_image_texture_cache) {
+        if (entry.image.texture_id != 0) glDeleteTextures(1, &entry.image.texture_id);
+        entry = {};
+    }
+}
+
 static unsigned int GetEditorNoiseTexture(EditorContext* editor, const char* declared_path) {
     if (!editor || !editor->project || !declared_path || !declared_path[0]) return 0;
 
@@ -1179,11 +1221,14 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->preview_depth = 0;
     editor->layer_fbo = 0;
     editor->layer_texture = 0;
+    editor->layer_depth = 0;
     editor->post_frame_rendered = false;
     editor->preview_vao = 0;
     editor->preview_width = 1920;
     editor->preview_height = 1080;
     editor->preview_initialized = false;
+    editor->shader_palette_picker_target = 0;
+    editor->shader_palette_picker_apply_pending = false;
     editor->preview_shader = nullptr;
     editor->sprite_shader = nullptr;
     editor->preview_current_shader_id = -1;
@@ -1247,6 +1292,7 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->mesh_modal_open = false;
     editor->mesh_modal_request_open = false;
     memset(&editor->editing_mesh, 0, sizeof(editor->editing_mesh));
+    rev::runtime::InitializeAssetFxConfig(&editor->editing_mesh.asset_fx);
     editor->editing_mesh.scale[0] = editor->editing_mesh.scale[1] = editor->editing_mesh.scale[2] = 1.0f;
     editor->mesh_cache_count = 0;
     memset(editor->mesh_cache, 0, sizeof(editor->mesh_cache));
@@ -1330,6 +1376,7 @@ EditorContext* CreateEditor(rev::platform::Window* window) {
     editor->project->runtime_fullscreen = true;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
+    rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
     rev::runtime::InitializeAudioEffects(&editor->project->audio_effects);
     memset(editor->project->project_path, 0, sizeof(editor->project->project_path));
     memset(editor->project->workspace_path, 0, sizeof(editor->project->workspace_path));
@@ -1381,7 +1428,8 @@ void DestroyEditor(EditorContext* editor) {
         delete editor->project;
     }
     
-    // Cleanup preview
+    // Cleanup preview textures while the editor OpenGL context is still alive.
+    ClearEditorImageTextureCache();
     CleanupPreview(editor);
     
     // Cleanup installed fonts list
@@ -1435,6 +1483,8 @@ static void RebaseProjectAssetList(char* paths, size_t paths_size, const char* a
 
 static void RebaseLoadedProjectAssets(ProjectData* project) {
     if (!project || !project->assets_path[0]) return;
+    RebaseProjectAssetPath(project->environment.asset_path,
+                           sizeof(project->environment.asset_path), project->assets_path);
     for (int scene_index = 0; scene_index < project->scene_count; ++scene_index) {
         SceneBlock* scene = &project->scenes[scene_index];
         for (int i = 0; i < scene->shader_cue_count; ++i) {
@@ -1470,6 +1520,161 @@ static void RebaseLoadedProjectAssets(ProjectData* project) {
     }
 }
 
+static bool ParseAssetFxJsonField(const char* line, rev::runtime::AssetFxConfig* asset_fx) {
+    if (!line || !asset_fx) return false;
+    rev::runtime::RevealEffect& fx = asset_fx->reveal;
+    int value = 0;
+    if (strstr(line, "\"reveal_enabled\":")) { sscanf_s(line, "\"reveal_enabled\": %d", &value); fx.enabled = value != 0; }
+    else if (strstr(line, "\"reveal_type\":")) sscanf_s(line, "\"reveal_type\": %d", &fx.type);
+    else if (strstr(line, "\"reveal_progress\":")) sscanf_s(line, "\"reveal_progress\": %f", &fx.progress);
+    else if (strstr(line, "\"reveal_invert\":")) { sscanf_s(line, "\"reveal_invert\": %d", &value); fx.invert = value != 0; }
+    else if (strstr(line, "\"reveal_angle\":")) sscanf_s(line, "\"reveal_angle\": %f", &fx.angle);
+    else if (strstr(line, "\"reveal_softness\":")) sscanf_s(line, "\"reveal_softness\": %f", &fx.softness);
+    else if (strstr(line, "\"reveal_scale\":")) sscanf_s(line, "\"reveal_scale\": %f", &fx.scale);
+    else if (strstr(line, "\"reveal_density\":")) sscanf_s(line, "\"reveal_density\": %f", &fx.density);
+    else if (strstr(line, "\"reveal_seed\":")) sscanf_s(line, "\"reveal_seed\": %d", &fx.seed);
+    else if (strstr(line, "\"reveal_pixel_size\":")) sscanf_s(line, "\"reveal_pixel_size\": %f", &fx.pixel_size);
+    else if (strstr(line, "\"reveal_mask_asset\":")) ParseJsonStringValue(line, fx.mask_asset_key, sizeof(fx.mask_asset_key));
+    else if (strstr(line, "\"curve_reveal_progress\":")) sscanf_s(line, "\"curve_reveal_progress\": %d", &fx.curve_progress);
+    else if (strstr(line, "\"reveal_origin\":")) sscanf_s(line, "\"reveal_origin\": [%f, %f]", &fx.origin[0], &fx.origin[1]);
+    else if (strstr(line, "\"reveal_frequency\":")) sscanf_s(line, "\"reveal_frequency\": %f", &fx.frequency);
+    else if (strstr(line, "\"reveal_edge_width\":")) sscanf_s(line, "\"reveal_edge_width\": %f", &fx.edge_width);
+    else if (strstr(line, "\"reveal_edge_color\":")) sscanf_s(line, "\"reveal_edge_color\": [%f, %f, %f, %f]", &fx.edge_color[0], &fx.edge_color[1], &fx.edge_color[2], &fx.edge_color[3]);
+    else if (strstr(line, "\"reveal_edge_intensity\":")) sscanf_s(line, "\"reveal_edge_intensity\": %f", &fx.edge_intensity);
+    else if (strstr(line, "\"reveal_edge_glow\":")) { sscanf_s(line, "\"reveal_edge_glow\": %d", &value); fx.edge_glow = value != 0; }
+    else if (strstr(line, "\"reveal_target_color\":")) sscanf_s(line, "\"reveal_target_color\": [%f, %f, %f]", &fx.target_color[0], &fx.target_color[1], &fx.target_color[2]);
+    else if (strstr(line, "\"reveal_color_tolerance\":")) sscanf_s(line, "\"reveal_color_tolerance\": %f", &fx.color_tolerance);
+    else if (strstr(line, "\"reveal_rgb_channel\":")) sscanf_s(line, "\"reveal_rgb_channel\": %d", &fx.rgb_channel);
+    else return false;
+    return true;
+}
+
+static bool ParseTextColorAnimationJsonField(const char* line,
+                                             rev::runtime::TextColorAnimation* animation) {
+    if (!line || !animation) return false;
+    if (strstr(line, "\"text_color_enabled\":")) sscanf_s(line, "\"text_color_enabled\": %d", &animation->enabled);
+    else if (strstr(line, "\"text_color_b\":")) sscanf_s(line, "\"text_color_b\": [%f, %f, %f]", &animation->color_b.r, &animation->color_b.g, &animation->color_b.b);
+    else if (strstr(line, "\"text_color_waveform\":")) sscanf_s(line, "\"text_color_waveform\": %d", &animation->waveform);
+    else if (strstr(line, "\"text_color_time_direction\":")) sscanf_s(line, "\"text_color_time_direction\": %d", &animation->time_direction);
+    else if (strstr(line, "\"text_color_spatial_direction\":")) sscanf_s(line, "\"text_color_spatial_direction\": %d", &animation->spatial_direction);
+    else if (strstr(line, "\"text_color_speed\":")) sscanf_s(line, "\"text_color_speed\": %f", &animation->speed);
+    else if (strstr(line, "\"text_color_spatial_cycles\":")) sscanf_s(line, "\"text_color_spatial_cycles\": %f", &animation->spatial_cycles);
+    else if (strstr(line, "\"text_color_phase\":")) sscanf_s(line, "\"text_color_phase\": %f", &animation->phase);
+    else if (strstr(line, "\"text_color_amount\":")) sscanf_s(line, "\"text_color_amount\": %f", &animation->amount);
+    else if (strstr(line, "\"text_color_playback\":")) sscanf_s(line, "\"text_color_playback\": %d", &animation->playback_mode);
+    else if (strstr(line, "\"text_color_stop_count\":")) sscanf_s(line, "\"text_color_stop_count\": %d", &animation->stop_count);
+    else if (strstr(line, "\"text_color_stop_")) {
+        int index = -1;
+        float position = 0.0f;
+        rev::runtime::ColorRGB color = {};
+        if (sscanf_s(line, "\"text_color_stop_%d\": [%f, %f, %f, %f]",
+                     &index, &position, &color.r, &color.g, &color.b) == 5 &&
+            index >= 0 && index < rev::runtime::kMaxTextColorStops) {
+            animation->stop_positions[index] = position;
+            animation->stop_colors[index] = color;
+        }
+    }
+    else return false;
+    return true;
+}
+
+static void WriteTextColorAnimationJsonFields(FILE* f,
+                                              const rev::runtime::TextColorAnimation& animation) {
+    fprintf(f, "          \"text_color_enabled\": %d,\n", animation.enabled);
+    fprintf(f, "          \"text_color_b\": [%.3f, %.3f, %.3f],\n", animation.color_b.r, animation.color_b.g, animation.color_b.b);
+    fprintf(f, "          \"text_color_waveform\": %d,\n", animation.waveform);
+    fprintf(f, "          \"text_color_time_direction\": %d,\n", animation.time_direction);
+    fprintf(f, "          \"text_color_spatial_direction\": %d,\n", animation.spatial_direction);
+    fprintf(f, "          \"text_color_speed\": %.3f,\n", animation.speed);
+    fprintf(f, "          \"text_color_spatial_cycles\": %.3f,\n", animation.spatial_cycles);
+    fprintf(f, "          \"text_color_phase\": %.3f,\n", animation.phase);
+    fprintf(f, "          \"text_color_amount\": %.3f,\n", animation.amount);
+    fprintf(f, "          \"text_color_playback\": %d,\n", animation.playback_mode);
+    fprintf(f, "          \"text_color_stop_count\": %d,\n", animation.stop_count);
+    for (int i = 0; i < animation.stop_count && i < rev::runtime::kMaxTextColorStops; ++i)
+        fprintf(f, "          \"text_color_stop_%d\": [%.3f, %.3f, %.3f, %.3f],\n",
+                i, animation.stop_positions[i], animation.stop_colors[i].r,
+                animation.stop_colors[i].g, animation.stop_colors[i].b);
+}
+
+static void WriteAssetFxJsonFields(FILE* f, const rev::runtime::AssetFxConfig& asset_fx, bool trailing_comma = true) {
+    const rev::runtime::RevealEffect& fx = asset_fx.reveal;
+    fprintf(f, "          \"reveal_enabled\": %d,\n", fx.enabled ? 1 : 0);
+    fprintf(f, "          \"reveal_type\": %d,\n", fx.type);
+    fprintf(f, "          \"reveal_progress\": %.3f,\n", fx.progress);
+    fprintf(f, "          \"reveal_invert\": %d,\n", fx.invert ? 1 : 0);
+    fprintf(f, "          \"reveal_angle\": %.3f,\n", fx.angle);
+    fprintf(f, "          \"reveal_softness\": %.3f,\n", fx.softness);
+    fprintf(f, "          \"reveal_scale\": %.3f,\n", fx.scale);
+    fprintf(f, "          \"reveal_density\": %.3f,\n", fx.density);
+    fprintf(f, "          \"reveal_seed\": %d,\n", fx.seed);
+    fprintf(f, "          \"reveal_pixel_size\": %.3f,\n", fx.pixel_size);
+    char escaped_mask[256] = {}; JsonEscapeString(fx.mask_asset_key, escaped_mask, sizeof(escaped_mask));
+    fprintf(f, "          \"reveal_mask_asset\": \"%s\",\n", escaped_mask);
+    fprintf(f, "          \"curve_reveal_progress\": %d,\n", fx.curve_progress);
+    fprintf(f, "          \"reveal_origin\": [%.3f, %.3f],\n", fx.origin[0], fx.origin[1]);
+    fprintf(f, "          \"reveal_frequency\": %.3f,\n", fx.frequency);
+    fprintf(f, "          \"reveal_edge_width\": %.3f,\n", fx.edge_width);
+    fprintf(f, "          \"reveal_edge_color\": [%.3f, %.3f, %.3f, %.3f],\n", fx.edge_color[0], fx.edge_color[1], fx.edge_color[2], fx.edge_color[3]);
+    fprintf(f, "          \"reveal_edge_intensity\": %.3f,\n", fx.edge_intensity);
+    fprintf(f, "          \"reveal_edge_glow\": %d,\n", fx.edge_glow ? 1 : 0);
+    fprintf(f, "          \"reveal_target_color\": [%.3f, %.3f, %.3f],\n", fx.target_color[0], fx.target_color[1], fx.target_color[2]);
+    fprintf(f, "          \"reveal_color_tolerance\": %.3f,\n", fx.color_tolerance);
+    fprintf(f, "          \"reveal_rgb_channel\": %d%s\n", fx.rgb_channel, trailing_comma ? "," : "");
+}
+
+static void ParseAssetFxPipeFields(const char* data, rev::runtime::AssetFxConfig* asset_fx) {
+    if (!data || !asset_fx) return;
+    rev::runtime::RevealEffect& fx = asset_fx->reveal;
+    const char* reveal = strstr(data, "|reveal:");
+    if (reveal) {
+        int enabled=0, invert=0;
+        sscanf_s(reveal+8, "%d,%d,%f,%d,%f,%f,%f,%f,%d,%f,%d,%63[^|\r\n]",
+            &enabled,&fx.type,&fx.progress,&invert,&fx.angle,&fx.softness,&fx.scale,&fx.density,
+            &fx.seed,&fx.pixel_size,&fx.curve_progress,fx.mask_asset_key,(unsigned)_countof(fx.mask_asset_key));
+        fx.enabled=enabled!=0; fx.invert=invert!=0;
+        if (strcmp(fx.mask_asset_key,"-")==0) fx.mask_asset_key[0]='\0';
+    }
+    const char* v2=strstr(data,"|assetfx2:");
+    if (v2) {
+        int glow=0;
+        sscanf_s(v2+10,"%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%d,%d,%d,%d",
+            &fx.origin[0],&fx.origin[1],&fx.frequency,&fx.edge_width,&fx.edge_color[0],&fx.edge_color[1],
+            &fx.edge_color[2],&fx.edge_color[3],&fx.edge_intensity,&glow,&fx.target_color[0],&fx.target_color[1],
+            &fx.target_color[2],&fx.color_tolerance,&fx.direction,&fx.coordinate_space,&fx.rgb_channel,
+            &fx.procedural_id,&fx.custom_glsl_id);
+        fx.edge_glow=glow!=0;
+    }
+}
+
+static void ParseTextColorAnimationPipeFields(const char* data,
+                                              rev::runtime::TextColorAnimation* animation) {
+    rev::runtime::InitializeTextColorAnimation(animation);
+    const char* tag = data ? strstr(data, "|textcolor:") : nullptr;
+    if (!tag) return;
+    sscanf_s(tag + 11, "%d,%f,%f,%f,%d,%d,%d,%f,%f,%f,%f",
+             &animation->enabled, &animation->color_b.r, &animation->color_b.g,
+             &animation->color_b.b, &animation->waveform, &animation->time_direction,
+             &animation->spatial_direction, &animation->speed, &animation->spatial_cycles,
+             &animation->phase, &animation->amount);
+    const char* gradient = strstr(data, "|textgradient:");
+    if (!gradient) { animation->stop_count = 0; return; }
+    const char* cursor = gradient + 14;
+    int count = 0;
+    if (sscanf_s(cursor, "%d,%d", &animation->playback_mode, &count) != 2) return;
+    if (count < 2) count = 2;
+    if (count > rev::runtime::kMaxTextColorStops) count = rev::runtime::kMaxTextColorStops;
+    animation->stop_count = count;
+    cursor = strchr(cursor, ';');
+    for (int i = 0; cursor && i < count; ++i) {
+        ++cursor;
+        sscanf_s(cursor, "%f,%f,%f,%f", &animation->stop_positions[i],
+                 &animation->stop_colors[i].r, &animation->stop_colors[i].g,
+                 &animation->stop_colors[i].b);
+        cursor = strchr(cursor, ';');
+    }
+}
+
 bool LoadProject(EditorContext* editor, const char* path) {
     if (!editor || !path) return false;
     
@@ -1495,6 +1700,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
     bool in_mesh_cues = false;
     bool in_post_effects = false;
     bool in_scene_layer_post_effects = false;
+    bool in_scene_asset_fx = false;
     bool in_curves = false;
     bool in_curve_points = false;
     bool in_trigger_tracks = false;
@@ -1506,6 +1712,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
     
     ShaderCue current_shader_cue = {};
     current_shader_cue.shader_pipeline_index = -1;
+    rev::runtime::InitializeAssetFxConfig(&current_shader_cue.asset_fx);
     // Initialize shader curve fields to -1 (no curve)
     current_shader_cue.curve_speed = current_shader_cue.curve_intensity = current_shader_cue.curve_warp = -1;
     current_shader_cue.curve_exposure = current_shader_cue.curve_fade = -1;
@@ -1515,8 +1722,12 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_shader_cue.curve_opacity = current_shader_cue.curve_exposure_ramp = current_shader_cue.curve_fade_ramp = -1;
     
     ImageCue current_image_cue = {};
+    current_image_cue.curve_x = current_image_cue.curve_y = current_image_cue.curve_scale = -1;
+    current_image_cue.curve_rotation = current_image_cue.curve_opacity = -1;
+    rev::runtime::InitializeAssetFxConfig(&current_image_cue.asset_fx);
     current_image_cue.curve_rotation = -1;
     AnimatedSpriteCue current_animated_sprite_cue = {};
+    rev::runtime::InitializeAssetFxConfig(&current_animated_sprite_cue.asset_fx);
     current_animated_sprite_cue.fps = 12.0f;
     current_animated_sprite_cue.playback_mode = 0;
     current_animated_sprite_cue.start_frame = 0;
@@ -1527,6 +1738,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_animated_sprite_cue.curve_opacity = -1;
     current_animated_sprite_cue.curve_frame = -1;
     PixelCue current_pixel_cue = {};
+    rev::runtime::InitializeAssetFxConfig(&current_pixel_cue.asset_fx);
     current_pixel_cue.fps = 12.0f;
     current_pixel_cue.playback_mode = 0;
     current_pixel_cue.snap_to_pixels = 1;
@@ -1554,6 +1766,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_pixel_cue.curve_frame = -1;
     current_pixel_cue.curve_palette_offset = -1;
     PixelEmitterCue current_pixel_emitter_cue = {};
+    rev::runtime::InitializeAssetFxConfig(&current_pixel_emitter_cue.asset_fx);
     current_pixel_emitter_cue.direction_y = 1.0f;
     current_pixel_emitter_cue.curve_x = current_pixel_emitter_cue.curve_y = -1;
     current_pixel_emitter_cue.curve_scale = current_pixel_emitter_cue.curve_rotation = -1;
@@ -1562,6 +1775,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_pixel_emitter_cue.curve_lifetime_min = current_pixel_emitter_cue.curve_lifetime_max = -1;
     current_pixel_emitter_cue.curve_scale_min = current_pixel_emitter_cue.curve_scale_max = -1;
     TextCue current_text_cue = {};
+    rev::runtime::InitializeTextColorAnimation(&current_text_cue.color_animation);
+    rev::runtime::InitializeAssetFxConfig(&current_text_cue.asset_fx);
     current_text_cue.alignment = rev::runtime::TextAlignmentCenter;
     current_text_cue.curve_x = -1;
     current_text_cue.curve_y = -1;
@@ -1573,6 +1788,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_text_cue.blend_mode = 0;
     current_text_cue.bake_mode = 0;
     ScrollTextCue current_scroll_text_cue = {};
+    rev::runtime::InitializeTextColorAnimation(&current_scroll_text_cue.color_animation);
+    rev::runtime::InitializeAssetFxConfig(&current_scroll_text_cue.asset_fx);
     strncpy_s(current_scroll_text_cue.font_name, sizeof(current_scroll_text_cue.font_name), "Arial", _TRUNCATE);
     current_scroll_text_cue.size = 40.0f;
     current_scroll_text_cue.color = {1.0f, 1.0f, 1.0f};
@@ -1616,6 +1833,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
     current_mesh_cue.curve_scale_x = current_mesh_cue.curve_scale_y = current_mesh_cue.curve_scale_z = -1;
     current_mesh_cue.curve_color_r = current_mesh_cue.curve_color_g = current_mesh_cue.curve_color_b = current_mesh_cue.curve_color_a = -1;
     current_mesh_cue.curve_mesh_size = current_mesh_cue.curve_metallic = current_mesh_cue.curve_roughness = current_mesh_cue.curve_fov = -1;
+    rev::runtime::InitializeAssetFxConfig(&current_mesh_cue.asset_fx);
     PostEffect current_post_effect = {};
     current_post_effect.enabled = true;
     current_post_effect.intensity = 1.0f;
@@ -1645,6 +1863,17 @@ bool LoadProject(EditorContext* editor, const char* path) {
             editor->project->loop_intro = (bool_value != 0);
             continue;
         }
+        if (strstr(start, "\"environment_asset_key\":"))
+            ParseJsonStringValue(start, editor->project->environment.asset_key, sizeof(editor->project->environment.asset_key));
+        else if (strstr(start, "\"environment_asset_path\":"))
+            ParseJsonStringValue(start, editor->project->environment.asset_path, sizeof(editor->project->environment.asset_path));
+        else if (sscanf_s(start, "\"environment_enabled\": %d", &bool_value) == 1)
+            editor->project->environment.enabled = bool_value != 0;
+        else if (sscanf_s(start, "\"environment_intensity\": %f", &editor->project->environment.intensity) == 1) {}
+        else if (sscanf_s(start, "\"environment_rotation\": %f", &editor->project->environment.rotation_degrees) == 1) {}
+        else if (sscanf_s(start, "\"environment_background_visible\": %d", &bool_value) == 1)
+            editor->project->environment.background_visible = bool_value != 0;
+        else if (sscanf_s(start, "\"environment_background_exposure\": %f", &editor->project->environment.background_exposure) == 1) {}
         if (sscanf_s(start, "\"loop_music\": %d", &bool_value) == 1) {
             editor->project->loop_music = (bool_value != 0);
             continue;
@@ -1851,6 +2080,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
         }
         
         // Section detection
+        if (in_scene_asset_fx && indent <= 6 && start[0] == '}') in_scene_asset_fx = false;
         if (strstr(start, "\"shader_cues\":")) {
             in_shader_cues = true;
             in_image_cues = false;
@@ -1952,6 +2182,10 @@ bool LoadProject(EditorContext* editor, const char* path) {
             in_mesh_cues = false;
             in_post_effects = false;
             in_scene_layer_post_effects = true;
+            in_scene_asset_fx = false;
+        } else if (strstr(start, "\"scene_asset_fx\":")) {
+            in_scene_asset_fx = true;
+            in_scene_layer_post_effects = false;
         } else if (strstr(start, "\"post_effects\":")) {
             in_shader_cues = false;
             in_image_cues = false;
@@ -1972,6 +2206,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
             ParseLayerPostEffectField(start, current_scene->scene_layer_post_effects,
                                       &current_scene->scene_layer_post_effect_count);
         }
+        if (in_scene_asset_fx && current_scene) ParseAssetFxJsonField(start, &current_scene->scene_asset_fx);
 
         if (in_post_effects && current_scene) {
             if (strstr(start, "\"type\":")) {
@@ -2028,7 +2263,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
 
         // Parse animated sprite cue fields
         if (in_animated_sprite_cues && current_scene) {
-            if (ParseAssetShaderField(start, current_animated_sprite_cue.shaders,
+            if (ParseAssetFxJsonField(start, &current_animated_sprite_cue.asset_fx)) {
+            } else if (ParseAssetShaderField(start, current_animated_sprite_cue.shaders,
                                       &current_animated_sprite_cue.shader_count)) {
                 // Parsed a per-asset shader field.
             } else if (ParseLayerPostEffectField(start, current_animated_sprite_cue.post_effects,
@@ -2091,6 +2327,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
                                           &current_animated_sprite_cue.shader_count);
                 AddAnimatedSpriteCue(current_scene, current_animated_sprite_cue);
                 memset(&current_animated_sprite_cue, 0, sizeof(current_animated_sprite_cue));
+                rev::runtime::InitializeAssetFxConfig(&current_animated_sprite_cue.asset_fx);
                 current_animated_sprite_cue.fps = 12.0f;
                 current_animated_sprite_cue.playback_mode = 0;
                 current_animated_sprite_cue.start_frame = 0;
@@ -2105,7 +2342,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
 
         // Parse indexed pixel cue fields
         if (in_pixel_cues && current_scene) {
-            if (ParseAssetShaderField(start, current_pixel_cue.shaders,
+            if (ParseAssetFxJsonField(start, &current_pixel_cue.asset_fx)) {
+            } else if (ParseAssetShaderField(start, current_pixel_cue.shaders,
                                       &current_pixel_cue.shader_count)) {
             } else if (ParseLayerPostEffectField(start, current_pixel_cue.post_effects,
                                                   &current_pixel_cue.post_effect_count)) {
@@ -2162,6 +2400,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
                                           &current_pixel_cue.shader_count);
                 AddPixelCue(current_scene, current_pixel_cue);
                 memset(&current_pixel_cue, 0, sizeof(current_pixel_cue));
+                rev::runtime::InitializeAssetFxConfig(&current_pixel_cue.asset_fx);
                 current_pixel_cue.fps = 12.0f;
                 current_pixel_cue.playback_mode = 0;
                 current_pixel_cue.snap_to_pixels = 1;
@@ -2177,7 +2416,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
         
         // Parse shader cue fields
         if (in_shader_cues && current_scene) {
-            if (strstr(start, "\"shader_name\":")) {
+            if (ParseAssetFxJsonField(start, &current_shader_cue.asset_fx)) {
+            } else if (strstr(start, "\"shader_name\":")) {
                 ParseJsonStringValue(start, current_shader_cue.shader_name, sizeof(current_shader_cue.shader_name));
             } else if (strstr(start, "\"shader_scene_id\":")) {
                 sscanf_s(start, "\"shader_scene_id\": %d", &current_shader_cue.shader_scene_id);
@@ -2316,6 +2556,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
                        current_shader_cue.cue_start, current_shader_cue.cue_end);
                 AddShaderCue(current_scene, current_shader_cue);
                 memset(&current_shader_cue, 0, sizeof(current_shader_cue));
+                current_shader_cue.shader_pipeline_index = -1;
+                rev::runtime::InitializeAssetFxConfig(&current_shader_cue.asset_fx);
             }
         }
         
@@ -2371,6 +2613,48 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 sscanf_s(start, "\"curve_rotation\": %d", &current_image_cue.curve_rotation);
             } else if (strstr(start, "\"curve_opacity\":")) {
                 sscanf_s(start, "\"curve_opacity\": %d", &current_image_cue.curve_opacity);
+            } else if (strstr(start, "\"reveal_enabled\":")) {
+                int value = 0; sscanf_s(start, "\"reveal_enabled\": %d", &value); current_image_cue.asset_fx.reveal.enabled = value != 0;
+            } else if (strstr(start, "\"reveal_type\":")) {
+                sscanf_s(start, "\"reveal_type\": %d", &current_image_cue.asset_fx.reveal.type);
+            } else if (strstr(start, "\"reveal_progress\":")) {
+                sscanf_s(start, "\"reveal_progress\": %f", &current_image_cue.asset_fx.reveal.progress);
+            } else if (strstr(start, "\"reveal_invert\":")) {
+                int value = 0; sscanf_s(start, "\"reveal_invert\": %d", &value); current_image_cue.asset_fx.reveal.invert = value != 0;
+            } else if (strstr(start, "\"reveal_angle\":")) {
+                sscanf_s(start, "\"reveal_angle\": %f", &current_image_cue.asset_fx.reveal.angle);
+            } else if (strstr(start, "\"reveal_softness\":")) {
+                sscanf_s(start, "\"reveal_softness\": %f", &current_image_cue.asset_fx.reveal.softness);
+            } else if (strstr(start, "\"reveal_scale\":")) {
+                sscanf_s(start, "\"reveal_scale\": %f", &current_image_cue.asset_fx.reveal.scale);
+            } else if (strstr(start, "\"reveal_density\":")) {
+                sscanf_s(start, "\"reveal_density\": %f", &current_image_cue.asset_fx.reveal.density);
+            } else if (strstr(start, "\"reveal_seed\":")) {
+                sscanf_s(start, "\"reveal_seed\": %d", &current_image_cue.asset_fx.reveal.seed);
+            } else if (strstr(start, "\"reveal_pixel_size\":")) {
+                sscanf_s(start, "\"reveal_pixel_size\": %f", &current_image_cue.asset_fx.reveal.pixel_size);
+            } else if (strstr(start, "\"reveal_mask_asset\":")) {
+                ParseJsonStringValue(start, current_image_cue.asset_fx.reveal.mask_asset_key, sizeof(current_image_cue.asset_fx.reveal.mask_asset_key));
+            } else if (strstr(start, "\"curve_reveal_progress\":")) {
+                sscanf_s(start, "\"curve_reveal_progress\": %d", &current_image_cue.asset_fx.reveal.curve_progress);
+            } else if (strstr(start, "\"reveal_origin\":")) {
+                sscanf_s(start, "\"reveal_origin\": [%f, %f]", &current_image_cue.asset_fx.reveal.origin[0], &current_image_cue.asset_fx.reveal.origin[1]);
+            } else if (strstr(start, "\"reveal_frequency\":")) {
+                sscanf_s(start, "\"reveal_frequency\": %f", &current_image_cue.asset_fx.reveal.frequency);
+            } else if (strstr(start, "\"reveal_edge_width\":")) {
+                sscanf_s(start, "\"reveal_edge_width\": %f", &current_image_cue.asset_fx.reveal.edge_width);
+            } else if (strstr(start, "\"reveal_edge_color\":")) {
+                sscanf_s(start, "\"reveal_edge_color\": [%f, %f, %f, %f]", &current_image_cue.asset_fx.reveal.edge_color[0], &current_image_cue.asset_fx.reveal.edge_color[1], &current_image_cue.asset_fx.reveal.edge_color[2], &current_image_cue.asset_fx.reveal.edge_color[3]);
+            } else if (strstr(start, "\"reveal_edge_intensity\":")) {
+                sscanf_s(start, "\"reveal_edge_intensity\": %f", &current_image_cue.asset_fx.reveal.edge_intensity);
+            } else if (strstr(start, "\"reveal_edge_glow\":")) {
+                int value=0; sscanf_s(start, "\"reveal_edge_glow\": %d", &value); current_image_cue.asset_fx.reveal.edge_glow=value!=0;
+            } else if (strstr(start, "\"reveal_target_color\":")) {
+                sscanf_s(start, "\"reveal_target_color\": [%f, %f, %f]", &current_image_cue.asset_fx.reveal.target_color[0], &current_image_cue.asset_fx.reveal.target_color[1], &current_image_cue.asset_fx.reveal.target_color[2]);
+            } else if (strstr(start, "\"reveal_color_tolerance\":")) {
+                sscanf_s(start, "\"reveal_color_tolerance\": %f", &current_image_cue.asset_fx.reveal.color_tolerance);
+            } else if (strstr(start, "\"reveal_rgb_channel\":")) {
+                sscanf_s(start, "\"reveal_rgb_channel\": %d", &current_image_cue.asset_fx.reveal.rgb_channel);
             } else if (indent == 8 && start[0] == '}' && current_image_cue.asset_key[0] != '\0') {
                 // End of image cue object - add it
                 // Initialize curve fields to -1 if not loaded (backwards compatibility)
@@ -2389,11 +2673,13 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 memset(&current_image_cue, 0, sizeof(current_image_cue));
                 current_image_cue.curve_x = current_image_cue.curve_y = current_image_cue.curve_scale = -1;
                 current_image_cue.curve_rotation = current_image_cue.curve_opacity = -1;
+                rev::runtime::InitializeAssetFxConfig(&current_image_cue.asset_fx);
             }
         }
 
         if (in_pixel_emitter_cues && current_scene) {
-            if (strstr(start, "\"asset_key\":")) {
+            if (ParseAssetFxJsonField(start, &current_pixel_emitter_cue.asset_fx)) {
+            } else if (strstr(start, "\"asset_key\":")) {
                 ParseJsonStringValue(start, current_pixel_emitter_cue.asset_key,
                                      sizeof(current_pixel_emitter_cue.asset_key));
             } else if (strstr(start, "\"asset_path\":")) {
@@ -2511,12 +2797,15 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 current_pixel_emitter_cue.curve_speed_min = current_pixel_emitter_cue.curve_speed_max = -1;
                 current_pixel_emitter_cue.curve_lifetime_min = current_pixel_emitter_cue.curve_lifetime_max = -1;
                 current_pixel_emitter_cue.curve_scale_min = current_pixel_emitter_cue.curve_scale_max = -1;
+                rev::runtime::InitializeAssetFxConfig(&current_pixel_emitter_cue.asset_fx);
             }
         }
 
         // Parse text cue fields
         if (in_text_cues && current_scene) {
-            if (strstr(start, "\"text\":")) {
+            if (ParseTextColorAnimationJsonField(start, &current_text_cue.color_animation)) {
+            } else if (ParseAssetFxJsonField(start, &current_text_cue.asset_fx)) {
+            } else if (strstr(start, "\"text\":")) {
                 // Robust parse: handle both valid JSON escaped text and legacy multiline text
                 // that may span multiple physical lines in old project files.
                 char escaped_text[512] = {};
@@ -2645,12 +2934,16 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 current_text_cue.bake_mode = 0;
                 current_text_cue.alignment = rev::runtime::TextAlignmentCenter;
                 InitializeTextAnimationConfig(&current_text_cue.animation);
+                rev::runtime::InitializeTextColorAnimation(&current_text_cue.color_animation);
+                rev::runtime::InitializeAssetFxConfig(&current_text_cue.asset_fx);
             }
         }
 
         // Parse scroll text cue fields
         if (in_scroll_text_cues && current_scene) {
-            if (strstr(start, "\"text\":")) {
+            if (ParseTextColorAnimationJsonField(start, &current_scroll_text_cue.color_animation)) {
+            } else if (ParseAssetFxJsonField(start, &current_scroll_text_cue.asset_fx)) {
+            } else if (strstr(start, "\"text\":")) {
                 ParseJsonStringValue(start, current_scroll_text_cue.text, sizeof(current_scroll_text_cue.text));
             } else if (strstr(start, "\"font_name\":")) {
                 ParseJsonStringValue(start, current_scroll_text_cue.font_name, sizeof(current_scroll_text_cue.font_name));
@@ -2779,11 +3072,15 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 current_scroll_text_cue.curve_wave_length = -1;
                 current_scroll_text_cue.curve_jitter_amp = -1;
                 current_scroll_text_cue.curve_jitter_freq = -1;
+                rev::runtime::InitializeTextColorAnimation(&current_scroll_text_cue.color_animation);
+                rev::runtime::InitializeAssetFxConfig(&current_scroll_text_cue.asset_fx);
             }
         }
 
         if (in_shader_text_cues && current_scene) {
-            if (strstr(start, "\"text\":")) ParseJsonStringValue(start, current_shader_text_cue.text, sizeof(current_shader_text_cue.text));
+            if (ParseTextColorAnimationJsonField(start, &current_shader_text_cue.color_animation)) {}
+            else if (ParseAssetFxJsonField(start, &current_shader_text_cue.asset_fx)) {}
+            else if (strstr(start, "\"text\":")) ParseJsonStringValue(start, current_shader_text_cue.text, sizeof(current_shader_text_cue.text));
             else if (strstr(start, "\"x\":")) sscanf_s(start, "\"x\": %f", &current_shader_text_cue.x);
             else if (strstr(start, "\"y\":")) sscanf_s(start, "\"y\": %f", &current_shader_text_cue.y);
             else if (strstr(start, "\"size\":")) sscanf_s(start, "\"size\": %f", &current_shader_text_cue.size);
@@ -2836,7 +3133,8 @@ bool LoadProject(EditorContext* editor, const char* path) {
 
         // Parse mesh cue fields
         if (in_mesh_cues && current_scene) {
-            if (strstr(start, "\"asset_key\":")) {
+            if (ParseAssetFxJsonField(start, &current_mesh_cue.asset_fx)) {
+            } else if (strstr(start, "\"asset_key\":")) {
                 ParseJsonStringValue(start, current_mesh_cue.asset_key, sizeof(current_mesh_cue.asset_key));
             } else if (strstr(start, "\"asset_path\":")) {
                 ParseJsonStringValue(start, current_mesh_cue.asset_path, sizeof(current_mesh_cue.asset_path));
@@ -2944,6 +3242,7 @@ bool LoadProject(EditorContext* editor, const char* path) {
                 blank.curve_scale_x = blank.curve_scale_y = blank.curve_scale_z = -1;
                 blank.curve_color_r = blank.curve_color_g = blank.curve_color_b = blank.curve_color_a = -1;
                 blank.curve_mesh_size = blank.curve_metallic = blank.curve_roughness = blank.curve_fov = -1;
+                rev::runtime::InitializeAssetFxConfig(&blank.asset_fx);
                 current_mesh_cue = blank;
             }
         }
@@ -3294,6 +3593,16 @@ bool SaveProject(EditorContext* editor, const char* path) {
     fprintf(f, "  \"runtime_fullscreen\": %d,\n", editor->project->runtime_fullscreen ? 1 : 0);
     fprintf(f, "  \"runtime_window_divisor\": %d,\n", editor->project->runtime_window_divisor);
     fprintf(f, "  \"runtime_title\": \"%s\",\n", escaped_runtime_title);
+    char escaped_environment_key[256] = {}, escaped_environment_path[1024] = {};
+    JsonEscapeString(editor->project->environment.asset_key, escaped_environment_key, sizeof(escaped_environment_key));
+    JsonEscapeString(editor->project->environment.asset_path, escaped_environment_path, sizeof(escaped_environment_path));
+    fprintf(f, "  \"environment_enabled\": %d,\n", editor->project->environment.enabled);
+    fprintf(f, "  \"environment_asset_key\": \"%s\",\n", escaped_environment_key);
+    fprintf(f, "  \"environment_asset_path\": \"%s\",\n", escaped_environment_path);
+    fprintf(f, "  \"environment_intensity\": %.3f,\n", editor->project->environment.intensity);
+    fprintf(f, "  \"environment_rotation\": %.3f,\n", editor->project->environment.rotation_degrees);
+    fprintf(f, "  \"environment_background_visible\": %d,\n", editor->project->environment.background_visible);
+    fprintf(f, "  \"environment_background_exposure\": %.3f,\n", editor->project->environment.background_exposure);
     fprintf(f, "  \"audio_gain_enabled\": %d,\n", editor->project->audio_effects.gain_enabled);
     fprintf(f, "  \"audio_gain_db\": %.3f,\n", editor->project->audio_effects.gain_db);
     fprintf(f, "  \"audio_curve_gain_db\": %d,\n", editor->project->audio_effects.curve_gain_db);
@@ -3442,7 +3751,8 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_palette_high_b\": %d,\n", cue->curve_palette_high_b);
             fprintf(f, "          \"curve_opacity\": %d,\n", cue->curve_opacity);
             fprintf(f, "          \"curve_exposure_ramp\": %d,\n", cue->curve_exposure_ramp);
-            fprintf(f, "          \"curve_fade_ramp\": %d\n", cue->curve_fade_ramp);
+            fprintf(f, "          \"curve_fade_ramp\": %d,\n", cue->curve_fade_ramp);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", (i < scene->shader_cue_count - 1) ? "," : "");
         }
         fprintf(f, "      ],\n");
@@ -3474,6 +3784,29 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_scale\": %d,\n", cue->curve_scale);
             fprintf(f, "          \"curve_rotation\": %d,\n", cue->curve_rotation);
             fprintf(f, "          \"curve_opacity\": %d,\n", cue->curve_opacity);
+            fprintf(f, "          \"reveal_enabled\": %d,\n", cue->asset_fx.reveal.enabled ? 1 : 0);
+            fprintf(f, "          \"reveal_type\": %d,\n", cue->asset_fx.reveal.type);
+            fprintf(f, "          \"reveal_progress\": %.3f,\n", cue->asset_fx.reveal.progress);
+            fprintf(f, "          \"reveal_invert\": %d,\n", cue->asset_fx.reveal.invert ? 1 : 0);
+            fprintf(f, "          \"reveal_angle\": %.3f,\n", cue->asset_fx.reveal.angle);
+            fprintf(f, "          \"reveal_softness\": %.3f,\n", cue->asset_fx.reveal.softness);
+            fprintf(f, "          \"reveal_scale\": %.3f,\n", cue->asset_fx.reveal.scale);
+            fprintf(f, "          \"reveal_density\": %.3f,\n", cue->asset_fx.reveal.density);
+            fprintf(f, "          \"reveal_seed\": %d,\n", cue->asset_fx.reveal.seed);
+            fprintf(f, "          \"reveal_pixel_size\": %.3f,\n", cue->asset_fx.reveal.pixel_size);
+            char escaped_reveal_mask[256] = {};
+            JsonEscapeString(cue->asset_fx.reveal.mask_asset_key, escaped_reveal_mask, sizeof(escaped_reveal_mask));
+            fprintf(f, "          \"reveal_mask_asset\": \"%s\",\n", escaped_reveal_mask);
+            fprintf(f, "          \"curve_reveal_progress\": %d,\n", cue->asset_fx.reveal.curve_progress);
+            fprintf(f, "          \"reveal_origin\": [%.3f, %.3f],\n", cue->asset_fx.reveal.origin[0], cue->asset_fx.reveal.origin[1]);
+            fprintf(f, "          \"reveal_frequency\": %.3f,\n", cue->asset_fx.reveal.frequency);
+            fprintf(f, "          \"reveal_edge_width\": %.3f,\n", cue->asset_fx.reveal.edge_width);
+            fprintf(f, "          \"reveal_edge_color\": [%.3f, %.3f, %.3f, %.3f],\n", cue->asset_fx.reveal.edge_color[0], cue->asset_fx.reveal.edge_color[1], cue->asset_fx.reveal.edge_color[2], cue->asset_fx.reveal.edge_color[3]);
+            fprintf(f, "          \"reveal_edge_intensity\": %.3f,\n", cue->asset_fx.reveal.edge_intensity);
+            fprintf(f, "          \"reveal_edge_glow\": %d,\n", cue->asset_fx.reveal.edge_glow ? 1 : 0);
+            fprintf(f, "          \"reveal_target_color\": [%.3f, %.3f, %.3f],\n", cue->asset_fx.reveal.target_color[0], cue->asset_fx.reveal.target_color[1], cue->asset_fx.reveal.target_color[2]);
+            fprintf(f, "          \"reveal_color_tolerance\": %.3f,\n", cue->asset_fx.reveal.color_tolerance);
+            fprintf(f, "          \"reveal_rgb_channel\": %d,\n", cue->asset_fx.reveal.rgb_channel);
             WriteAssetShaderFields(f, cue->shaders, cue->shader_count);
             WriteLayerPostEffectFields(f, cue->post_effects, cue->post_effect_count);
             fprintf(f, "        }%s\n", (i < scene->image_cue_count - 1) ? "," : "");
@@ -3517,6 +3850,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_rotation\": %d,\n", cue->curve_rotation);
             fprintf(f, "          \"curve_opacity\": %d,\n", cue->curve_opacity);
             fprintf(f, "          \"curve_frame\": %d,\n", cue->curve_frame);
+            WriteAssetFxJsonFields(f, cue->asset_fx);
             WriteAssetShaderFields(f, cue->shaders, cue->shader_count);
             WriteLayerPostEffectFields(f, cue->post_effects, cue->post_effect_count);
             fprintf(f, "        }%s\n", (i < scene->animated_sprite_cue_count - 1) ? "," : "");
@@ -3556,6 +3890,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_opacity\": %d,\n", cue->curve_opacity);
             fprintf(f, "          \"curve_frame\": %d,\n", cue->curve_frame);
             fprintf(f, "          \"curve_palette_offset\": %d,\n", cue->curve_palette_offset);
+            WriteAssetFxJsonFields(f, cue->asset_fx);
             WriteAssetShaderFields(f, cue->shaders, cue->shader_count);
             WriteLayerPostEffectFields(f, cue->post_effects, cue->post_effect_count);
             fprintf(f, "        }%s\n", (i < scene->pixel_cue_count - 1) ? "," : "");
@@ -3624,7 +3959,8 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"attachment_offset_x\": %.3f,\n", cue->attachment_offset[0]);
             fprintf(f, "          \"attachment_offset_y\": %.3f,\n", cue->attachment_offset[1]);
             fprintf(f, "          \"attachment_offset_z\": %.3f,\n", cue->attachment_offset[2]);
-            fprintf(f, "          \"attachment_axis\": %d\n", cue->attachment_axis);
+            fprintf(f, "          \"attachment_axis\": %d,\n", cue->attachment_axis);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", (i < scene->pixel_emitter_cue_count - 1) ? "," : "");
         }
         fprintf(f, "      ],\n");
@@ -3632,6 +3968,9 @@ bool SaveProject(EditorContext* editor, const char* path) {
         fprintf(f, "      \"scene_layer_post_effects\": {\n");
         WriteLayerPostEffectFields(f, scene->scene_layer_post_effects,
                        scene->scene_layer_post_effect_count);
+        fprintf(f, "      },\n");
+        fprintf(f, "      \"scene_asset_fx\": {\n");
+        WriteAssetFxJsonFields(f, scene->scene_asset_fx, false);
         fprintf(f, "      },\n");
         
         // Text cues
@@ -3668,6 +4007,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"alignment\": %d,\n", cue->alignment);
             fprintf(f, "          \"color\": [%.3f, %.3f, %.3f],\n",
                 cue->color.r, cue->color.g, cue->color.b);
+            WriteTextColorAnimationJsonFields(f, cue->color_animation);
             fprintf(f, "          \"effect_type\": %d,\n", cue->effect_type);
             fprintf(f, "          \"cue_start\": %.3f,\n", cue->cue_start);
             fprintf(f, "          \"cue_end\": %.3f,\n", cue->cue_end);
@@ -3691,7 +4031,8 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"glyph_meta_key\": \"%s\",\n", escaped_glyph_meta_key);
             fprintf(f, "          \"glyph_meta_path\": \"%s\",\n", escaped_glyph_meta_path);
             fprintf(f, "          \"animation\": \"%s\",\n", escaped_animation);
-            fprintf(f, "          \"layer_order\": %d\n", cue->layer_order);
+            fprintf(f, "          \"layer_order\": %d,\n", cue->layer_order);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", (i < scene->text_cue_count - 1) ? "," : "");
         }
         fprintf(f, "      ],\n");
@@ -3716,6 +4057,7 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"size\": %.3f,\n", cue->size);
             fprintf(f, "          \"rotation\": %.3f,\n", cue->rotation);
             fprintf(f, "          \"color\": [%.3f, %.3f, %.3f],\n", cue->color.r, cue->color.g, cue->color.b);
+            WriteTextColorAnimationJsonFields(f, cue->color_animation);
             fprintf(f, "          \"cue_start\": %.3f,\n", cue->cue_start);
             fprintf(f, "          \"cue_end\": %.3f,\n", cue->cue_end);
             fprintf(f, "          \"fade_in_start\": %.3f,\n", cue->fade_in_start);
@@ -3758,7 +4100,8 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_jitter_amp\": %d,\n", cue->curve_jitter_amp);
             fprintf(f, "          \"curve_jitter_freq\": %d,\n", cue->curve_jitter_freq);
             fprintf(f, "          \"baked_asset_key\": \"%s\",\n", escaped_baked_key);
-            fprintf(f, "          \"baked_asset_path\": \"%s\"\n", escaped_baked_path);
+            fprintf(f, "          \"baked_asset_path\": \"%s\",\n", escaped_baked_path);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", (i < scene->scroll_text_cue_count - 1) ? "," : "");
         }
         fprintf(f, "      ],\n");
@@ -3772,13 +4115,15 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"text\": \"%s\",\n", escaped_text);
             fprintf(f, "          \"x\": %.3f,\n          \"y\": %.3f,\n          \"size\": %.3f,\n", cue->x, cue->y, cue->size);
             fprintf(f, "          \"color\": [%.3f, %.3f, %.3f],\n", cue->color.r, cue->color.g, cue->color.b);
+            WriteTextColorAnimationJsonFields(f, cue->color_animation);
             fprintf(f, "          \"opacity\": %.3f,\n          \"mode\": %d,\n          \"alignment\": %d,\n", cue->opacity, cue->mode, cue->alignment);
             fprintf(f, "          \"direction\": %d,\n          \"loop_mode\": %d,\n          \"speed\": %.3f,\n          \"spacing\": %.3f,\n", cue->direction, cue->loop_mode, cue->speed, cue->spacing);
             fprintf(f, "          \"cue_start\": %.3f,\n          \"cue_end\": %.3f,\n          \"fade_in\": %.3f,\n          \"fade_out\": %.3f,\n", cue->cue_start, cue->cue_end, cue->fade_in, cue->fade_out);
             fprintf(f, "          \"layer_order\": %d,\n          \"blend_mode\": %d,\n", cue->layer_order, cue->blend_mode);
             fprintf(f, "          \"curve_x\": %d,\n          \"curve_y\": %d,\n          \"curve_size\": %d,\n", cue->curve_x, cue->curve_y, cue->curve_size);
             fprintf(f, "          \"curve_color_r\": %d,\n          \"curve_color_g\": %d,\n          \"curve_color_b\": %d,\n", cue->curve_color_r, cue->curve_color_g, cue->curve_color_b);
-            fprintf(f, "          \"curve_opacity\": %d,\n          \"curve_speed\": %d,\n          \"curve_spacing\": %d\n", cue->curve_opacity, cue->curve_speed, cue->curve_spacing);
+            fprintf(f, "          \"curve_opacity\": %d,\n          \"curve_speed\": %d,\n          \"curve_spacing\": %d,\n", cue->curve_opacity, cue->curve_speed, cue->curve_spacing);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", i + 1 < scene->shader_text_cue_count ? "," : "");
         }
         fprintf(f, "      ],\n");
@@ -3878,7 +4223,8 @@ bool SaveProject(EditorContext* editor, const char* path) {
             fprintf(f, "          \"curve_roughness\": %d,\n", cue->curve_roughness);
             fprintf(f, "          \"curve_fov\": %d,\n", cue->curve_fov);
             fprintf(f, "          \"use_imported_light\": %d,\n", cue->use_imported_light);
-            fprintf(f, "          \"use_imported_camera\": %d\n", cue->use_imported_camera);
+            fprintf(f, "          \"use_imported_camera\": %d,\n", cue->use_imported_camera);
+            WriteAssetFxJsonFields(f, cue->asset_fx, false);
             fprintf(f, "        }%s\n", (i < scene->mesh_cue_count - 1) ? "," : "");
         }
         fprintf(f, "      ]\n");
@@ -4029,6 +4375,7 @@ bool NewProject(EditorContext* editor) {
     editor->project->runtime_fullscreen = true;
     editor->project->runtime_window_divisor = 1;
     strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), "HiMYM - Minimal Intro Test", _TRUNCATE);
+    rev::runtime::InitializeEnvironmentSettings(&editor->project->environment);
     memset(editor->project->project_path, 0, sizeof(editor->project->project_path));
     memset(editor->project->workspace_path, 0, sizeof(editor->project->workspace_path));
     memset(editor->project->assets_path, 0, sizeof(editor->project->assets_path));
@@ -4347,6 +4694,10 @@ static bool ProjectMeshUsesAssetFile(const ProjectData* project, const MeshCue* 
 
 static bool ProjectUsesAssetFile(const ProjectData* project, const char* file_name) {
     if (!project || !file_name || !file_name[0]) return false;
+
+    if (project->environment.enabled &&
+        (AssetNameMatches(file_name, project->environment.asset_key) ||
+         AssetNameMatches(file_name, project->environment.asset_path))) return true;
 
     for (int pipeline_index = 0; pipeline_index < project->shader_pipeline_count; ++pipeline_index) {
         const rev::runtime::ShaderPipeline& pipeline = project->shader_pipelines[pipeline_index];
@@ -4748,6 +5099,8 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
     int runtime_fullscreen_setting = 1;
     int runtime_window_divisor_setting = 1;
     char runtime_title_setting[128] = "HiMYM - Minimal Intro Test";
+    rev::runtime::EnvironmentSettings environment_settings = {};
+    rev::runtime::InitializeEnvironmentSettings(&environment_settings);
     AudioEffects audio_effects = {};
     rev::runtime::InitializeAudioEffects(&audio_effects);
     
@@ -4793,6 +5146,17 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                 strncpy_s(runtime_title_setting, sizeof(runtime_title_setting), start + 14, _TRUNCATE);
                 size_t title_len = strcspn(runtime_title_setting, "\r\n");
                 runtime_title_setting[title_len] = '\0';
+            } else if (sscanf_s(start, "environment_enabled=%d", &environment_settings.enabled) == 1) {
+            } else if (strncmp(start, "environment_asset_key=", 22) == 0) {
+                strncpy_s(environment_settings.asset_key, sizeof(environment_settings.asset_key), start + 22, _TRUNCATE);
+                environment_settings.asset_key[strcspn(environment_settings.asset_key, "\r\n")] = '\0';
+            } else if (strncmp(start, "environment_asset_path=", 23) == 0) {
+                strncpy_s(environment_settings.asset_path, sizeof(environment_settings.asset_path), start + 23, _TRUNCATE);
+                environment_settings.asset_path[strcspn(environment_settings.asset_path, "\r\n")] = '\0';
+            } else if (sscanf_s(start, "environment_intensity=%f", &environment_settings.intensity) == 1) {
+            } else if (sscanf_s(start, "environment_rotation=%f", &environment_settings.rotation_degrees) == 1) {
+            } else if (sscanf_s(start, "environment_background_visible=%d", &environment_settings.background_visible) == 1) {
+            } else if (sscanf_s(start, "environment_background_exposure=%f", &environment_settings.background_exposure) == 1) {
             } else if (sscanf_s(start, "audio_gain_enabled=%d", &audio_effects.gain_enabled) == 1) {
             } else if (sscanf_s(start, "audio_gain_db=%f", &audio_effects.gain_db) == 1) {
             } else if (sscanf_s(start, "audio_curve_gain_db=%d", &audio_effects.curve_gain_db) == 1) {
@@ -4860,6 +5224,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                 &cue.noise.speed_y, &cue.noise.seed, &cue.noise.contrast
             );
             ParseShaderNoiseMapPaths(start, cue.noise_textures.paths);
+            ParseAssetFxPipeFields(start, &cue.asset_fx);
             
             if (parsed >= 18) { // At least basic params
                 cue.shader_scene_id = shader_id;
@@ -4949,6 +5314,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             if (!p1) continue;
             ImageCue cue = {};
             cue.curve_rotation = -1;
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
             size_t key_len = (size_t)(p1 - start);
             if (key_len >= sizeof(cue.asset_key)) key_len = sizeof(cue.asset_key) - 1;
             strncpy_s(cue.asset_key, start, key_len);
@@ -4973,6 +5339,32 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                     AddScene(editor, "Imported Scene", total_duration);
                 SceneBlock* scene = &editor->project->scenes[0];
                 ParseLayerPostEffectsPipe(start, 21, cue.post_effects, &cue.post_effect_count);
+                char* reveal = strstr(start, "|reveal:");
+                if (reveal) {
+                    int enabled = 0, invert = 0;
+                    sscanf_s(reveal + 8, "%d,%d,%f,%d,%f,%f,%f,%f,%d,%f,%d,%63[^|\r\n]",
+                        &enabled, &cue.asset_fx.reveal.type, &cue.asset_fx.reveal.progress, &invert,
+                        &cue.asset_fx.reveal.angle, &cue.asset_fx.reveal.softness, &cue.asset_fx.reveal.scale,
+                        &cue.asset_fx.reveal.density, &cue.asset_fx.reveal.seed, &cue.asset_fx.reveal.pixel_size,
+                        &cue.asset_fx.reveal.curve_progress, cue.asset_fx.reveal.mask_asset_key,
+                        (unsigned)_countof(cue.asset_fx.reveal.mask_asset_key));
+                    cue.asset_fx.reveal.enabled = enabled != 0;
+                    cue.asset_fx.reveal.invert = invert != 0;
+                    if (strcmp(cue.asset_fx.reveal.mask_asset_key, "-") == 0) cue.asset_fx.reveal.mask_asset_key[0] = '\0';
+                }
+                char* asset_fx2 = strstr(start, "|assetfx2:");
+                if (asset_fx2) {
+                    int edge_glow = 0;
+                    sscanf_s(asset_fx2 + 10, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%d,%d,%d,%d",
+                        &cue.asset_fx.reveal.origin[0], &cue.asset_fx.reveal.origin[1], &cue.asset_fx.reveal.frequency,
+                        &cue.asset_fx.reveal.edge_width, &cue.asset_fx.reveal.edge_color[0], &cue.asset_fx.reveal.edge_color[1],
+                        &cue.asset_fx.reveal.edge_color[2], &cue.asset_fx.reveal.edge_color[3], &cue.asset_fx.reveal.edge_intensity,
+                        &edge_glow, &cue.asset_fx.reveal.target_color[0], &cue.asset_fx.reveal.target_color[1],
+                        &cue.asset_fx.reveal.target_color[2], &cue.asset_fx.reveal.color_tolerance,
+                        &cue.asset_fx.reveal.direction, &cue.asset_fx.reveal.coordinate_space, &cue.asset_fx.reveal.rgb_channel,
+                        &cue.asset_fx.reveal.procedural_id, &cue.asset_fx.reveal.custom_glsl_id);
+                    cue.asset_fx.reveal.edge_glow = edge_glow != 0;
+                }
                 AddImageCue(scene, cue);
                 printf("[ImportFromCues] Imported image cue: %s\n", cue.asset_key);
             }
@@ -4985,6 +5377,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             char* p1 = strchr(start, '|');
             if (!p1) continue;
             AnimatedSpriteCue cue = {};
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
             cue.fps = 12.0f;
             cue.playback_mode = 0;
             cue.start_frame = 0;
@@ -5019,6 +5412,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                     AddScene(editor, "Imported Scene", total_duration);
                 SceneBlock* scene = &editor->project->scenes[0];
                 ParseLayerPostEffectsPipe(start, 26, cue.post_effects, &cue.post_effect_count);
+                ParseAssetFxPipeFields(start, &cue.asset_fx);
                 AddAnimatedSpriteCue(scene, cue);
                 printf("[ImportFromCues] Imported animated sprite cue: %s\n", cue.sprite_name);
             }
@@ -5031,6 +5425,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             char* p1 = strchr(start, '|');
             if (!p1) continue;
             PixelCue cue = {};
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
             cue.fps = 12.0f;
             cue.snap_to_pixels = 1;
             cue.curve_x = cue.curve_y = cue.curve_scale = cue.curve_rotation = cue.curve_opacity = cue.curve_frame = cue.curve_palette_offset = -1;
@@ -5054,6 +5449,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                     AddScene(editor, "Imported Scene", total_duration);
                 SceneBlock* scene = &editor->project->scenes[0];
                 ParseLayerPostEffectsPipe(start, 25, cue.post_effects, &cue.post_effect_count);
+                ParseAssetFxPipeFields(start, &cue.asset_fx);
                 AddPixelCue(scene, cue);
             }
             continue;
@@ -5063,6 +5459,8 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             char* p1 = strchr(start, '|');
             if (!p1) continue;
             PixelEmitterCue cue = {};
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
+            ParseAssetFxPipeFields(start, &cue.asset_fx);
             cue.direction_y = 1.0f;
             cue.curve_x = cue.curve_y = -1;
             cue.curve_scale = cue.curve_rotation = -1;
@@ -5105,6 +5503,9 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             char* p1 = strchr(start, '|');
             if (!p1) continue;
             TextCue cue = {};
+            ParseTextColorAnimationPipeFields(start, &cue.color_animation);
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
+            ParseAssetFxPipeFields(start, &cue.asset_fx);
             cue.alignment = rev::runtime::TextAlignmentCenter;
             size_t text_len = (size_t)(p1 - start);
             if (text_len >= sizeof(cue.text)) text_len = sizeof(cue.text) - 1;
@@ -5165,7 +5566,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
                     if (*p == '|') ++pipe_count;
                 }
                 if (pipe_count >= 31) {
-                    const char* last_pipe = strrchr(p2 + 1, '|');
+                    const char* last_pipe = strstr(p2 + 1, "|align=");
                     int alignment = rev::runtime::TextAlignmentCenter;
                     if (last_pipe && sscanf_s(last_pipe + 1, "align=%d", &alignment) == 1 &&
                         alignment >= rev::runtime::TextAlignmentLeft &&
@@ -5199,6 +5600,8 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             *pipe = 0;
             ShaderTextCue cue;
             rev::runtime::InitializeShaderTextCue(&cue);
+            ParseTextColorAnimationPipeFields(pipe + 1, &cue.color_animation);
+            ParseAssetFxPipeFields(start, &cue.asset_fx);
             char decoded[512] = {}; const char* src = start; char* dst = decoded;
             while (*src && dst < decoded + 511) { if (src[0] == '\\' && src[1] == 'n') { *dst++ = '\n'; src += 2; } else *dst++ = *src++; }
             strncpy_s(cue.text, decoded, _TRUNCATE);
@@ -5218,6 +5621,9 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             char* p1 = strchr(start, '|');
             if (!p1) continue;
             ScrollTextCue cue = {};
+            ParseTextColorAnimationPipeFields(start, &cue.color_animation);
+            rev::runtime::InitializeAssetFxConfig(&cue.asset_fx);
+            ParseAssetFxPipeFields(start, &cue.asset_fx);
             cue.opacity = 1.0f;
             cue.size = 40.0f;
             cue.speed = 0.25f;
@@ -5267,6 +5673,10 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             if (parsed >= 45) strncpy_s(cue.baked_asset_key, baked_key, _TRUNCATE);
             if (parsed >= 46) strncpy_s(cue.baked_asset_path, baked_path, _TRUNCATE);
 
+            char* text_color_extension = strstr(p2 + 1, "|textcolor:");
+            char* reveal_extension = strstr(p2 + 1, "|reveal:");
+            if (reveal_extension) *reveal_extension = '\0';
+            if (text_color_extension) *text_color_extension = '\0';
             char* last_separator = strrchr(p2 + 1, '|');
             if (last_separator) {
                 char* previous_separator = last_separator - 1;
@@ -5320,6 +5730,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             }
 
             if (parsed >= 8) {
+                if (reveal_extension) *reveal_extension = '|';
                 if (editor->project->scene_count == 0) {
                     AddScene(editor, "Imported Scene", total_duration);
                 }
@@ -5408,6 +5819,7 @@ bool ImportFromCues(EditorContext* editor, const char* cues_path) {
             editor->project->runtime_window_divisor = 1;
         }
         strncpy_s(editor->project->runtime_title, sizeof(editor->project->runtime_title), runtime_title_setting, _TRUNCATE);
+        editor->project->environment = environment_settings;
         editor->project->audio_effects = audio_effects;
     }
     
@@ -5450,6 +5862,34 @@ static void WriteAssetShadersPipe(FILE* f, const AssetShader* shaders, int shade
                 shader.curve_palette_mid_r, shader.curve_palette_mid_g, shader.curve_palette_mid_b,
                 shader.curve_palette_high_r, shader.curve_palette_high_g, shader.curve_palette_high_b);
     }
+}
+
+static void WriteAssetFxPipe(FILE* f, const rev::runtime::AssetFxConfig& asset_fx) {
+    const rev::runtime::RevealEffect& reveal = asset_fx.reveal;
+    fprintf(f, "|reveal:%d,%d,%.6f,%d,%.6f,%.6f,%.6f,%.6f,%d,%.6f,%d,%s",
+        reveal.enabled ? 1 : 0, reveal.type, reveal.progress, reveal.invert ? 1 : 0,
+        reveal.angle, reveal.softness, reveal.scale, reveal.density, reveal.seed,
+        reveal.pixel_size, reveal.curve_progress, reveal.mask_asset_key[0] ? reveal.mask_asset_key : "-");
+    fprintf(f, "|assetfx2:%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%d,%d",
+        reveal.origin[0], reveal.origin[1], reveal.frequency, reveal.edge_width,
+        reveal.edge_color[0], reveal.edge_color[1], reveal.edge_color[2], reveal.edge_color[3],
+        reveal.edge_intensity, reveal.edge_glow ? 1 : 0, reveal.target_color[0],
+        reveal.target_color[1], reveal.target_color[2], reveal.color_tolerance,
+        reveal.direction, reveal.coordinate_space, reveal.rgb_channel,
+        reveal.procedural_id, reveal.custom_glsl_id);
+}
+
+static void WriteTextColorAnimationPipe(FILE* f,
+                                        const rev::runtime::TextColorAnimation& animation) {
+    fprintf(f, "|textcolor:%d,%.6f,%.6f,%.6f,%d,%d,%d,%.6f,%.6f,%.6f,%.6f",
+            animation.enabled, animation.color_b.r, animation.color_b.g, animation.color_b.b,
+            animation.waveform, animation.time_direction, animation.spatial_direction,
+            animation.speed, animation.spatial_cycles, animation.phase, animation.amount);
+    fprintf(f, "|textgradient:%d,%d", animation.playback_mode, animation.stop_count);
+    for (int i = 0; i < animation.stop_count && i < rev::runtime::kMaxTextColorStops; ++i)
+        fprintf(f, ";%.6f,%.6f,%.6f,%.6f", animation.stop_positions[i],
+                animation.stop_colors[i].r, animation.stop_colors[i].g,
+                animation.stop_colors[i].b);
 }
 
 bool ExportProject(EditorContext* editor, const char* output_path) {
@@ -5527,7 +5967,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 "%d|%d|%d|%d|%d|%d|%d|%d|%d|"
                 "%d|%d|%d|%d|%d|%d|%d|%d|"
                 "%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|"
-                "%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%s|%s|%s|%s\n",
+                "%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%s|%s|%s|%s",
                 cue->shader_scene_id,
                 cue->palette_low.r, cue->palette_low.g, cue->palette_low.b,
                 cue->palette_mid.r, cue->palette_mid.g, cue->palette_mid.b,
@@ -5555,6 +5995,8 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 cue->noise_textures.paths[2][0] ? cue->noise_textures.paths[2] : "-",
                 cue->noise_textures.paths[3][0] ? cue->noise_textures.paths[3] : "-"
             );
+            WriteAssetFxPipe(f, cue->asset_fx);
+            fprintf(f, "\n");
             
             shader_cue_id++;
         }
@@ -5636,6 +6078,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
         fprintf(f, "%.3f|%.3f", scene_start, scene_start + scene->duration);
         WriteLayerPostEffectsPipe(f, scene->scene_layer_post_effects,
                                   scene->scene_layer_post_effect_count);
+        WriteAssetFxPipe(f, scene->scene_asset_fx);
         fprintf(f, "\n");
     }
 
@@ -5702,6 +6145,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
             );
             WriteLayerPostEffectsPipe(f, cue->post_effects, cue->post_effect_count);
             WriteAssetShadersPipe(f, cue->shaders, cue->shader_count);
+            WriteAssetFxPipe(f, cue->asset_fx);
             fprintf(f, "\n");
         }
     }
@@ -5741,6 +6185,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 cue->rotation, cue->curve_rotation);
             WriteLayerPostEffectsPipe(f, cue->post_effects, cue->post_effect_count);
             WriteAssetShadersPipe(f, cue->shaders, cue->shader_count);
+            WriteAssetFxPipe(f, cue->asset_fx);
             fprintf(f, "\n");
         }
     }
@@ -5773,6 +6218,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 cue->curve_frame, cue->curve_palette_offset);
             WriteLayerPostEffectsPipe(f, cue->post_effects, cue->post_effect_count);
             WriteAssetShadersPipe(f, cue->shaders, cue->shader_count);
+            WriteAssetFxPipe(f, cue->asset_fx);
             fprintf(f, "\n");
         }
     }
@@ -5794,7 +6240,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
             for (char* p = asset_path; *p; ++p) if (*p == '\\') *p = '/';
             float abs_start = scene_start + cue->cue_start;
             float abs_end = cue->cue_end < 0.0f ? scene_start + scene->duration : scene_start + cue->cue_end;
-            fprintf(f, "%s|%s|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%.3f|%d|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%u|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f|%.3f|%d|%s|%s|%.3f|%.3f|%.3f|%d\n",
+            fprintf(f, "%s|%s|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%.3f|%d|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%u|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f|%.3f|%d|%s|%s|%.3f|%.3f|%.3f|%d",
                 cue->asset_key, asset_path, cue->visual_source, cue->primitive_shape,
                 cue->x, cue->y, cue->scale, cue->rotation, cue->opacity,
                 abs_start, abs_end, cue->layer_order, cue->blend_mode,
@@ -5809,6 +6255,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 cue->attachment_enabled, cue->attachment_mesh_key, cue->attachment_node_name,
                 cue->attachment_offset[0], cue->attachment_offset[1],
                 cue->attachment_offset[2], cue->attachment_axis);
+            WriteAssetFxPipe(f, cue->asset_fx); fprintf(f, "\n");
         }
     }
 
@@ -5907,7 +6354,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 }
             }
             
-            fprintf(f, "%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s|%s|%s|%s|%.3f|%d|%s|align=%d\n",
+            fprintf(f, "%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s|%s|%s|%s|%.3f|%d|%s|align=%d",
                 encoded_text, cue->font_name, cue->x, cue->y, cue->size,
                 cue->color.r, cue->color.g, cue->color.b,
                 cue->effect_type, abs_start, abs_end,
@@ -5921,6 +6368,8 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 glyph_atlas_key, glyph_atlas_path, glyph_meta_key, glyph_meta_path,
                 cue->rotation, cue->curve_rotation, serialized_animation, cue->alignment
             );
+            WriteTextColorAnimationPipe(f, cue->color_animation);
+            WriteAssetFxPipe(f, cue->asset_fx); fprintf(f, "\n");
         }
     }
     
@@ -6014,7 +6463,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 }
             }
 
-            fprintf(f, "%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f|%d|%s|%s|%s|%s|%s|%s|%.3f|%d|%.3f|%d\n",
+            fprintf(f, "%s|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%.3f|%d|%s|%s|%s|%s|%s|%s|%.3f|%d|%.3f|%d",
                 encoded_text, cue->font_name,
                 cue->x, cue->y, cue->size,
                 cue->color.r, cue->color.g, cue->color.b,
@@ -6033,6 +6482,8 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 glyph_atlas_key, glyph_atlas_path, glyph_meta_key, glyph_meta_path,
                 cue->wave_length, cue->curve_wave_length,
                 cue->rotation, cue->curve_rotation);
+            WriteTextColorAnimationPipe(f, cue->color_animation);
+            WriteAssetFxPipe(f, cue->asset_fx); fprintf(f, "\n");
         }
     }
 
@@ -6049,7 +6500,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
             for (const char* src = cue->text; *src && dst < encoded + 1022; ++src) {
                 if (*src == '\n') { *dst++ = '\\'; *dst++ = 'n'; } else *dst++ = *src;
             }
-            fprintf(f, "%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n",
+            fprintf(f, "%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
                     encoded, cue->x, cue->y, cue->size, cue->color.r, cue->color.g, cue->color.b,
                     cue->opacity, cue->mode, cue->alignment, cue->direction, cue->loop_mode,
                     cue->speed, cue->spacing, scene_start + cue->cue_start, scene_start + cue->cue_end,
@@ -6057,6 +6508,8 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                     cue->curve_x, cue->curve_y, cue->curve_size,
                     cue->curve_color_r, cue->curve_color_g, cue->curve_color_b,
                     cue->curve_opacity, cue->curve_speed, cue->curve_spacing);
+            WriteTextColorAnimationPipe(f, cue->color_animation);
+            WriteAssetFxPipe(f, cue->asset_fx); fprintf(f, "\n");
         }
     }
     fprintf(f, "\n");
@@ -6135,7 +6588,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 used_mesh_key_count++;
             }
 
-            fprintf(f, "%s|%s|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f\n",
+            fprintf(f, "%s|%s|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.3f|%d|%d|%d|%d|%.3f|%.3f|%.3f|%.3f",
                 export_asset_key, cue->asset_path, cue->mesh_type,
                 cue->pos[0],   cue->pos[1],   cue->pos[2],
                 cue->rot[0],   cue->rot[1],   cue->rot[2],
@@ -6154,6 +6607,7 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
                 cue->use_imported_light, cue->use_imported_camera,
                 cue->emissive_color[0], cue->emissive_color[1], cue->emissive_color[2], cue->emissive_strength
             );
+            WriteAssetFxPipe(f, cue->asset_fx); fprintf(f, "\n");
         }
     }
 
@@ -6207,6 +6661,13 @@ bool ExportProject(EditorContext* editor, const char* output_path) {
     fprintf(f, "runtime_fullscreen=%d\n", editor->project->runtime_fullscreen ? 1 : 0);
     fprintf(f, "runtime_window_divisor=%d\n", editor->project->runtime_window_divisor);
     fprintf(f, "runtime_title=%s\n", editor->project->runtime_title);
+    fprintf(f, "environment_enabled=%d\n", editor->project->environment.enabled);
+    fprintf(f, "environment_asset_key=%s\n", editor->project->environment.asset_key);
+    fprintf(f, "environment_asset_path=%s\n", editor->project->environment.asset_path);
+    fprintf(f, "environment_intensity=%.3f\n", editor->project->environment.intensity);
+    fprintf(f, "environment_rotation=%.3f\n", editor->project->environment.rotation_degrees);
+    fprintf(f, "environment_background_visible=%d\n", editor->project->environment.background_visible);
+    fprintf(f, "environment_background_exposure=%.3f\n", editor->project->environment.background_exposure);
     fprintf(f, "audio_gain_enabled=%d\n", editor->project->audio_effects.gain_enabled);
     fprintf(f, "audio_gain_db=%.3f\n", editor->project->audio_effects.gain_db);
     fprintf(f, "audio_curve_gain_db=%d\n", editor->project->audio_effects.curve_gain_db);
@@ -6815,6 +7276,7 @@ int AddScene(EditorContext* editor, const char* name, float duration) {
     scene->post_effect_count = 0;
     scene->post_effect_capacity = 0;
     scene->scene_layer_post_effect_count = 0;
+    rev::runtime::InitializeAssetFxConfig(&scene->scene_asset_fx);
     for (int i = 0; i < rev::runtime::kMaxLayerPostEffects; ++i) {
         scene->scene_layer_post_effects[i] = {};
         scene->scene_layer_post_effects[i].type = -1;
@@ -7296,6 +7758,17 @@ void main() {
     gl_Position = vec4(x, y, 0.0, 1.0);
 }
 )";
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+static const char* preview_environment_background_fragment_shader = R"(
+#version 330 core
+in vec2 uv;
+out vec4 fragColor;
+uniform sampler2D u_environment_map;
+uniform float u_environment_rotation;
+uniform float u_environment_exposure;
+void main(){vec2 p=vec2(fract(uv.x+u_environment_rotation/6.28318530718),clamp(uv.y,0.0,1.0));vec3 c=texture(u_environment_map,p).rgb*u_environment_exposure;fragColor=vec4(pow(max(c,vec3(0.0)),vec3(1.0/2.2)),1.0);}
+)";
+#endif
 
 static void SetMeshNoiseUniforms(rev::shader::Program* program,
                                  const rev::mesh::MaterialSlot* slot) {
@@ -7531,6 +8004,7 @@ void main() {
 static const char* sprite_vertex_shader = R"(
 #version 330 core
 out vec2 uv;
+out vec2 local_uv;
 uniform vec2 u_position;  // -1 to 1
 uniform vec2 u_size;      // width, height in normalized coords
 uniform float u_rotation; // degrees around the sprite centre
@@ -7540,7 +8014,7 @@ void main() {
     float x = -1.0 + float((gl_VertexID & 1) << 1);
     float y = -1.0 + float((gl_VertexID >> 1) << 1);
     float base_v = (y + 1.0) * 0.5;
-    vec2 local_uv = vec2((x + 1.0) * 0.5, mix(base_v, 1.0 - base_v, u_flip_v));
+    local_uv = vec2((x + 1.0) * 0.5, mix(base_v, 1.0 - base_v, u_flip_v));
     uv = mix(u_uv_rect.xy, u_uv_rect.zw, local_uv);
     // Use Z = 0.999 to ensure sprites render in front of 3D meshes even if depth state isn't fully reset
     float angle = radians(u_rotation);
@@ -7555,13 +8029,83 @@ void main() {
 static const char* sprite_fragment_shader = R"(
 #version 330 core
 in vec2 uv;
+in vec2 local_uv;
 out vec4 fragColor;
 uniform sampler2D u_texture;
 uniform float u_opacity;
 uniform vec3 u_color_tint;
+uniform vec3 u_text_color_samples[9];
+uniform int u_text_color_vertical;
+uniform int u_reveal_enabled;
+uniform int u_reveal_type;
+uniform float u_reveal_progress;
+uniform int u_reveal_invert;
+uniform float u_reveal_angle;
+uniform float u_reveal_softness;
+uniform float u_reveal_scale;
+uniform float u_reveal_density;
+uniform float u_reveal_seed;
+uniform float u_reveal_pixel_size;
+uniform vec2 u_reveal_origin;
+uniform float u_reveal_frequency;
+uniform float u_reveal_edge_width;
+uniform vec4 u_reveal_edge_color;
+uniform float u_reveal_edge_intensity;
+uniform vec3 u_reveal_target_color;
+uniform float u_reveal_color_tolerance;
+uniform int u_reveal_rgb_channel;
+uniform sampler2D u_reveal_mask;
+float revealHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7)) + u_reveal_seed * 17.0) * 43758.5453); }
+float revealThreshold(vec2 p, vec4 source) {
+    float a = radians(u_reveal_angle); vec2 q = p - 0.5;
+    vec2 r = vec2(q.x*cos(a)-q.y*sin(a), q.x*sin(a)+q.y*cos(a)) + 0.5;
+    if (u_reveal_type == 1) return clamp(r.x, 0.0, 1.0);
+    if (u_reveal_type == 2) return floor(clamp(r.y, 0.0, 0.999999)*max(u_reveal_density,1.0))/max(u_reveal_density-1.0,1.0);
+    if (u_reveal_type == 3) return revealHash(floor(p*max(u_reveal_density,1.0)));
+    if (u_reveal_type == 4) return dot(source.rgb, vec3(0.2126,0.7152,0.0722));
+    if (u_reveal_type == 5) return revealHash(floor(p*max(u_reveal_scale,1.0)));
+    if (u_reveal_type == 6) return texture(u_reveal_mask, p).r;
+    if (u_reveal_type == 7) return fract(r.x*max(u_reveal_density,1.0));
+    if (u_reveal_type == 8) return clamp(length(p-u_reveal_origin)*1.41421356,0.0,1.0);
+    if (u_reveal_type == 9) return fract(atan(p.y-u_reveal_origin.y,p.x-u_reveal_origin.x)/6.2831853+1.0);
+    if (u_reveal_type == 10) return revealHash(floor(p*max(u_reveal_density,1.0)));
+    if (u_reveal_type == 11) { vec2 c=floor(p*max(u_reveal_density,2.0)); return mod(c.x+c.y,2.0); }
+    if (u_reveal_type == 12) return revealHash(floor(p*max(u_reveal_scale,1.0)));
+    float hi=max(source.r,max(source.g,source.b)),lo=min(source.r,min(source.g,source.b)),chroma=hi-lo,hue=0.0;
+    if(chroma>0.00001){if(hi==source.r)hue=mod((source.g-source.b)/chroma,6.0);else if(hi==source.g)hue=(source.b-source.r)/chroma+2.0;else hue=(source.r-source.g)/chroma+4.0;hue=fract(hue/6.0);}
+    if(u_reveal_type==13)return hue; if(u_reveal_type==14)return hi<=0.00001?0.0:chroma/hi;
+    if(u_reveal_type==15)return u_reveal_rgb_channel==0?source.r:(u_reveal_rgb_channel==1?source.g:source.b);
+    if(u_reveal_type==16)return clamp(length(source.rgb-u_reveal_target_color)/max(u_reveal_color_tolerance,0.0001),0.0,1.0);
+    if(u_reveal_type==17)return source.a;
+    if(u_reveal_type==18||u_reveal_type==20||u_reveal_type==21||u_reveal_type==27||u_reveal_type==28){vec2 n=p*max(u_reveal_frequency,1.0);float f=0.0;f+=revealHash(floor(n))*.5333;n=n*2.03+17.1;f+=revealHash(floor(n))*.2667;n=n*2.01+11.7;f+=revealHash(floor(n))*.1333;n=n*2.04+7.3;f+=revealHash(floor(n))*.0667;return u_reveal_type==20?smoothstep(.2,.8,f):f;}
+    if(u_reveal_type==19){vec2 g=fract(p*max(u_reveal_scale,1.0));vec2 c=floor(p*max(u_reveal_scale,1.0));float d=1.0;d=min(d,length(g-vec2(revealHash(c),revealHash(c+9.1))));d=min(d,length(g-vec2(revealHash(c+vec2(1,0)),revealHash(c+vec2(1,9.1)))));d=min(d,length(g-vec2(revealHash(c+vec2(0,1)),revealHash(c+vec2(0,10.1)))));return clamp(d*1.5,0.0,1.0);}
+    if(u_reveal_type==22)return clamp(r.x+sin(r.y*max(u_reveal_frequency,1.0)*6.2831853)*.15,0.0,1.0);
+    if(u_reveal_type==23){vec2 d=p-u_reveal_origin;return fract(length(d)*max(u_reveal_frequency,1.0)+atan(d.y,d.x)/6.2831853);}
+    if(u_reveal_type==24)return fract(length(p-u_reveal_origin)*max(u_reveal_frequency,1.0));
+    if(u_reveal_type==25){float b=floor(p.y*max(u_reveal_density,1.0));return revealHash(vec2(floor((p.x+revealHash(vec2(b))*.2)*max(u_reveal_scale,1.0)),b));}
+    if(u_reveal_type==26){vec2 q=mod(floor(p*vec2(1920,1080)),4.0);return(mod(q.x+q.y*2.0,4.0)+mod(q.y+q.x*2.0,4.0)*4.0)/15.0;}
+    return 0.0;
+}
 void main() {
     vec4 texColor = texture(u_texture, uv);
-    fragColor = vec4(texColor.rgb * u_color_tint, texColor.a * u_opacity);
+    float visibility = 1.0;
+    float threshold = 0.0;
+    if (u_reveal_enabled != 0) {
+        threshold = revealThreshold(uv, texColor);
+        float progress = u_reveal_invert != 0 ? 1.0-u_reveal_progress : u_reveal_progress;
+        if (progress <= 0.0) visibility = 0.0;
+        else if (progress >= 1.0) visibility = 1.0;
+        else visibility = 1.0-smoothstep(progress-max(u_reveal_softness,0.00001), progress+max(u_reveal_softness,0.00001), threshold);
+    }
+    float edge=(u_reveal_enabled!=0&&u_reveal_progress>0.0&&u_reveal_progress<1.0&&u_reveal_edge_width>0.0)?1.0-smoothstep(u_reveal_edge_width,u_reveal_edge_width+max(u_reveal_softness,.00001),abs(threshold-(u_reveal_invert!=0?1.0-u_reveal_progress:u_reveal_progress))):0.0;
+    float sample_position = clamp(local_uv.y, 0.0, 1.0) * 8.0;
+    int sample_index = min(int(sample_position), 7);
+    vec3 text_tint = u_text_color_vertical != 0
+        ? mix(u_text_color_samples[sample_index], u_text_color_samples[sample_index + 1],
+              sample_position - float(sample_index))
+        : u_color_tint;
+    vec3 rgb=mix(texColor.rgb*text_tint,u_reveal_edge_color.rgb,clamp(edge*u_reveal_edge_intensity,0.0,1.0));
+    fragColor=vec4(rgb,texColor.a*u_opacity*max(visibility,edge*u_reveal_edge_color.a));
 }
 )";
 
@@ -7574,19 +8118,28 @@ static bool DrawPreviewGlyphRun(rev::shader::Program* program,
                                 float jitter_amp, float jitter_freq, float time, float rotation,
                                 bool horizontal_scroll, int alignment,
                                 const rev::runtime::TextAnimationConfig* animation = nullptr,
-                                float animation_time = 0.0f) {
+                                float animation_time = 0.0f,
+                                const rev::runtime::TextColorAnimation* color_animation = nullptr) {
     if (!program || !atlas || atlas->texture_id == 0 || !text) return false;
     int u_pos = rev::shader::GetUniformLocation(program, "u_position");
     int u_sz = rev::shader::GetUniformLocation(program, "u_size");
     int u_tex = rev::shader::GetUniformLocation(program, "u_texture");
     int u_opa = rev::shader::GetUniformLocation(program, "u_opacity");
     int u_col = rev::shader::GetUniformLocation(program, "u_color_tint");
+    int u_vertical_color = rev::shader::GetUniformLocation(program, "u_text_color_vertical");
+    int u_color_samples[9] = {};
+    for (int i = 0; i < 9; ++i) {
+        char name[40] = {};
+        sprintf_s(name, "u_text_color_samples[%d]", i);
+        u_color_samples[i] = rev::shader::GetUniformLocation(program, name);
+    }
     int u_rot = rev::shader::GetUniformLocation(program, "u_rotation");
     int u_uv = rev::shader::GetUniformLocation(program, "u_uv_rect");
     int u_flip_v = rev::shader::GetUniformLocation(program, "u_flip_v");
     if (u_tex >= 0) rev::shader::SetInt(program, u_tex, 0);
     if (u_opa >= 0) rev::shader::SetFloat(program, u_opa, opacity);
     if (u_col >= 0) rev::shader::SetVec3(program, u_col, r, g, b);
+    if (u_vertical_color >= 0) rev::shader::SetInt(program, u_vertical_color, 0);
     if (u_rot >= 0) rev::shader::SetFloat(program, u_rot, rotation);
     if (u_flip_v >= 0) rev::shader::SetFloat(program, u_flip_v, 1.0f);
     if (spacing < 0.01f) spacing = 0.01f;
@@ -7689,6 +8242,28 @@ static bool DrawPreviewGlyphRun(rev::shader::Program* program,
             if (u_opa >= 0) rev::shader::SetFloat(program, u_opa, opacity);
             if (u_rot >= 0) rev::shader::SetFloat(program, u_rot, rotation);
         }
+        if (color_animation && color_animation->enabled && u_col >= 0) {
+            float spatial_position = character_count > 1 ?
+                (float)current_character_index / (float)(character_count - 1) : 0.0f;
+            const rev::runtime::ColorRGB base = {r, g, b};
+            const bool vertical_color = color_animation->spatial_direction >= 2;
+            if (vertical_color) spatial_position = (float)line_index / (float)line_count;
+            const rev::runtime::ColorRGB animated = rev::runtime::EvaluateTextAnimatedColor(
+                color_animation, base, animation_time, spatial_position);
+            rev::shader::SetVec3(program, u_col, animated.r, animated.g, animated.b);
+            if (vertical_color) {
+                for (int i = 0; i < 9; ++i) {
+                    const float line_position = ((float)line_index + (float)i / 8.0f) /
+                                                (float)line_count;
+                    const rev::runtime::ColorRGB sample = rev::runtime::EvaluateTextAnimatedColor(
+                        color_animation, base, animation_time, line_position);
+                    if (u_color_samples[i] >= 0)
+                        rev::shader::SetVec3(program, u_color_samples[i], sample.r, sample.g, sample.b);
+                }
+            }
+            if (u_vertical_color >= 0)
+                rev::shader::SetInt(program, u_vertical_color, vertical_color ? 1 : 0);
+        }
         if (u_pos >= 0) rev::shader::SetVec2(program, u_pos, glyph_x * 2.0f - 1.0f, -((glyph_y * 2.0f) - 1.0f));
         if (u_sz >= 0) rev::shader::SetVec2(program, u_sz, w, h);
         if (u_uv >= 0) rev::shader::SetVec4(program, u_uv, glyph->u0, glyph->v0, glyph->u1, glyph->v1);
@@ -7697,6 +8272,7 @@ static bool DrawPreviewGlyphRun(rev::shader::Program* program,
         ++glyph_index;
         drew_glyph = true;
     }
+    if (u_vertical_color >= 0) rev::shader::SetInt(program, u_vertical_color, 0);
     return drew_glyph;
 }
 
@@ -7751,8 +8327,13 @@ void main() {
 }
 )";
 
-static const char* mesh_fragment_shader = R"(
-#version 330 core
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+#define HIMYM_MESH_DETAIL_GLSL "#define HIMYM_HIGH_DETAIL_RENDER 1\n"
+#else
+#define HIMYM_MESH_DETAIL_GLSL ""
+#endif
+static const char* mesh_fragment_shader =
+"#version 330 core\n" HIMYM_MESH_DETAIL_GLSL R"(
 in vec3 v_frag_pos;
 in vec3 v_normal;
 in vec2 v_uv;
@@ -7799,6 +8380,31 @@ uniform float u_noise_detail;
 uniform float u_noise_roughness;
 uniform float u_noise_distortion;
 uniform float u_noise_strength;
+uniform sampler2D u_environment_map;
+uniform int u_environment_enabled;
+uniform float u_environment_intensity;
+uniform float u_environment_rotation;
+uniform float u_environment_max_lod;
+vec3 sample_environment(vec3 direction) {
+    direction = normalize(direction);
+    float longitude = atan(direction.z, direction.x) + u_environment_rotation;
+    vec2 uv = vec2(fract(longitude / 6.28318530718 + 0.5), acos(clamp(direction.y,-1.0,1.0)) / 3.14159265359);
+    return texture(u_environment_map, uv).rgb * u_environment_intensity;
+}
+vec3 sample_environment_lod(vec3 direction,float lod) {
+    direction=normalize(direction);
+    float longitude=atan(direction.z,direction.x)+u_environment_rotation;
+    vec2 uv=vec2(fract(longitude/6.28318530718+0.5),acos(clamp(direction.y,-1.0,1.0))/3.14159265359);
+    return textureLod(u_environment_map,uv,clamp(lod,0.0,u_environment_max_lod)).rgb*u_environment_intensity;
+}
+vec3 environment_brdf(vec3 specular_color,float roughness,float no_v) {
+    vec4 c0=vec4(-1.0,-0.0275,-0.572,0.022);
+    vec4 c1=vec4(1.0,0.0425,1.04,-0.04);
+    vec4 r=roughness*c0+c1;
+    float a004=min(r.x*r.x,exp2(-9.28*no_v))*r.x+r.y;
+    vec2 ab=vec2(-1.04,1.04)*a004+r.zw;
+    return specular_color*ab.x+ab.y;
+}
 float hash31(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -7832,9 +8438,15 @@ float shadow_visibility(vec3 normal, vec3 light_dir) {
     float bias = max(0.0015 * (1.0 - dot(normal, light_dir)), 0.0003);
     vec2 texel = 1.0 / vec2(textureSize(u_shadow_map, 0));
     float visible = 0.0;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    for (int x=-2;x<=2;++x) for(int y=-2;y<=2;++y)
+        visible += p.z - bias <= texture(u_shadow_map, p.xy + vec2(x,y)*texel).r ? 1.0 : 0.0;
+    return visible / 25.0;
+#else
     for (int x=-1;x<=1;++x) for(int y=-1;y<=1;++y)
         visible += p.z - bias <= texture(u_shadow_map, p.xy + vec2(x,y)*texel).r ? 1.0 : 0.0;
     return visible / 9.0;
+#endif
 }
 void main() {
     vec3  base = u_color.rgb;
@@ -7886,10 +8498,30 @@ void main() {
     float visibility  = shadow_visibility(norm, ldir);
     float occlusion = u_has_occlusion_texture != 0
         ? mix(1.0, texture(u_occlusion_texture, v_uv).r, u_occlusion_strength) : 1.0;
-    vec3  result      = base * 0.15 * occlusion + (diffuse + spec) * ndotl * visibility * u_light_color * light_weight + emissive;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    float sky_weight = norm.y * 0.5 + 0.5;
+    vec3 environment_diffuse = mix(vec3(0.025,0.020,0.018), vec3(0.22,0.30,0.42), sky_weight);
+    vec3 reflected = reflect(-vdir, norm);
+    float reflection_sky = reflected.y * 0.5 + 0.5;
+    vec3 environment_specular = mix(vec3(0.035,0.028,0.024), vec3(0.30,0.40,0.58), reflection_sky);
+    if (u_environment_enabled != 0) {
+        environment_diffuse = sample_environment_lod(norm,u_environment_max_lod);
+        environment_specular = sample_environment_lod(reflected,material_roughness*u_environment_max_lod);
+    }
+    vec3 environment_fresnel = f0 + (max(vec3(1.0-material_roughness),f0)-f0)*pow(1.0-ndotv,5.0);
+    vec3 environment_specular_brdf=environment_brdf(environment_fresnel,material_roughness,ndotv);
+    vec3 environment = ((1.0-environment_fresnel)*(1.0-material_metallic)*base*environment_diffuse
+        + environment_specular_brdf*environment_specular)*occlusion;
+    vec3 result = environment + (diffuse + spec) * ndotl * visibility * u_light_color * light_weight + emissive;
+#else
+    vec3 result = base * 0.15 * occlusion + (diffuse + spec) * ndotl * visibility * u_light_color * light_weight + emissive;
+#endif
     fragColor = vec4(pow(max(result, vec3(0.0)), vec3(1.0/2.2)), alpha);
 }
 )";
+#undef HIMYM_MESH_DETAIL_GLSL
+static unsigned int g_preview_environment_texture = 0;
+static rev::shader::Program* g_preview_environment_background_shader = nullptr;
 
 static uint32_t LoadGltfPreviewTexture(const char* path, bool, void*) {
     rev::runtime::ImageTexture texture{};
@@ -7902,6 +8534,7 @@ static uint32_t LoadGltfPreviewTexture(const char* path, bool, void*) {
 static rev::shader::Program* g_preview_shader_cache[128] = {};
 static rev::shader::Program* g_asset_shader_cache[128] = {};
 static rev::mesh::ShadowMap g_preview_mesh_shadow = {};
+static bool g_preview_mesh_shadows_enabled = false;
 
 struct PreviewPipelinePassState {
     rev::shader::Program* program;
@@ -8058,7 +8691,7 @@ static bool EnsurePreviewPipeline(EditorContext* editor, int pipeline_index) {
             glBindTexture(GL_TEXTURE_2D, target.textures[buffer]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, target.width, target.height,
                          0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -8074,9 +8707,14 @@ static bool EnsurePreviewPipeline(EditorContext* editor, int pipeline_index) {
     return state.valid;
 }
 
+static void ApplyPreviewAssetFx(rev::shader::Program* program, const rev::runtime::AssetFxConfig& config,
+                                const ProjectData* project, float local_time);
+
 static bool RenderPreviewPipeline(EditorContext* editor, int pipeline_index, float time,
                                   float time_delta, int frame, bool blend_layer,
-                                  int blend_mode, float opacity) {
+                                  int blend_mode, float opacity,
+                                  const rev::runtime::AssetFxConfig* asset_fx,
+                                  float asset_fx_time) {
     if (!EnsurePreviewPipeline(editor, pipeline_index) || !editor->sprite_shader) return false;
     typedef void (*PFNGLBINDFRAMEBUFFERPROC)(unsigned int, unsigned int);
     typedef void (*PFNGLACTIVETEXTUREPROC)(unsigned int);
@@ -8157,6 +8795,7 @@ static bool RenderPreviewPipeline(EditorContext* editor, int pipeline_index, flo
     glActiveTexture(0x84C0);
     glBindTexture(GL_TEXTURE_2D, image.textures[image.front]);
     rev::shader::SetInt(sprite, rev::shader::GetUniformLocation(sprite, "u_texture"), 0);
+    if (asset_fx) ApplyPreviewAssetFx(sprite, *asset_fx, editor->project, asset_fx_time);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     // The shared sprite shader expects normal image/text atlas orientation
     // outside this FBO composite. Do not leak the pipeline's render-target flip.
@@ -8316,6 +8955,24 @@ static void DrawPreviewShaderText(rev::shader::Program* program, const ShaderTex
     if (cue.mode == 0) cursor -= cue.alignment == 1 ? text_width * 0.5f : cue.alignment == 2 ? text_width : 0.0f;
     else { float travel = width + text_width, moved = local * speed * viewport_scale; if (cue.loop_mode == 0 && travel > 0.0f) moved = fmodf(moved, travel); else if (moved > travel) moved = travel; cursor = cue.direction == 1 ? -text_width + moved : width - moved; }
     rev::shader::Use(program);
+    const rev::runtime::RevealEffect& fx = cue.asset_fx.reveal;
+    float fx_progress = fx.progress;
+    if (fx.curve_progress >= 0 && fx.curve_progress < curve_count && curves) {
+        const rev::curve::Curve& curve = curves[fx.curve_progress];
+        fx_progress = rev::curve::Evaluate(curve, curve.duration > 0.0f ? local / curve.duration : 0.0f);
+    }
+    if (fx_progress < 0.0f) fx_progress = 0.0f; else if (fx_progress > 1.0f) fx_progress = 1.0f;
+    auto U = [&](const char* name) { return rev::shader::GetUniformLocation(program, name); };
+    rev::shader::SetInt(program,U("u_reveal_enabled"),fx.enabled?1:0); rev::shader::SetInt(program,U("u_reveal_type"),fx.type);
+    rev::shader::SetFloat(program,U("u_reveal_progress"),fx_progress); rev::shader::SetInt(program,U("u_reveal_invert"),fx.invert?1:0);
+    rev::shader::SetFloat(program,U("u_reveal_angle"),fx.angle); rev::shader::SetFloat(program,U("u_reveal_softness"),fx.softness);
+    rev::shader::SetFloat(program,U("u_reveal_scale"),fx.scale); rev::shader::SetFloat(program,U("u_reveal_density"),fx.density);
+    rev::shader::SetFloat(program,U("u_reveal_seed"),(float)fx.seed); rev::shader::SetFloat(program,U("u_reveal_frequency"),fx.frequency);
+    rev::shader::SetVec2(program,U("u_reveal_origin"),fx.origin[0],fx.origin[1]); rev::shader::SetFloat(program,U("u_reveal_edge_width"),fx.edge_width);
+    rev::shader::SetVec4(program,U("u_reveal_edge_color"),fx.edge_color[0],fx.edge_color[1],fx.edge_color[2],fx.edge_color[3]);
+    rev::shader::SetFloat(program,U("u_reveal_edge_intensity"),fx.edge_intensity*(fx.edge_glow?1.5f:1.0f));
+    rev::shader::SetVec3(program,U("u_reveal_target_color"),fx.target_color[0],fx.target_color[1],fx.target_color[2]);
+    rev::shader::SetFloat(program,U("u_reveal_color_tolerance"),fx.color_tolerance); rev::shader::SetInt(program,U("u_reveal_rgb_channel"),fx.rgb_channel);
     int up = rev::shader::GetUniformLocation(program, "u_position");
     rev::shader::SetVec2(program, rev::shader::GetUniformLocation(program, "u_size"), glyph_width / width, glyph_height / height);
     rev::shader::SetVec4(program, rev::shader::GetUniformLocation(program, "u_color"), color_r, color_g, color_b, alpha);
@@ -8323,12 +8980,44 @@ static void DrawPreviewShaderText(rev::shader::Program* program, const ShaderTex
     for (size_t i = 0; i < length; ++i, cursor += advance) {
         float center = cursor + glyph_width * 0.5f;
         if (center + glyph_width * 0.5f < 0 || center - glyph_width * 0.5f > width) continue;
+        if (cue.color_animation.enabled) {
+            const float spatial_position = length > 1 ? (float)i / (float)(length - 1) : 0.0f;
+            const rev::runtime::ColorRGB base = {color_r, color_g, color_b};
+            const rev::runtime::ColorRGB animated = rev::runtime::EvaluateTextAnimatedColor(
+                &cue.color_animation, base, local, spatial_position);
+            rev::shader::SetVec4(program, rev::shader::GetUniformLocation(program, "u_color"),
+                                 animated.r, animated.g, animated.b, alpha);
+        }
         unsigned int packed, last; rev::runtime::GetShaderTextGlyph((unsigned char)cue.text[i], &packed, &last);
         for (int r = 0; r < 6; ++r) rev::shader::SetFloat(program, rows[r], (float)((packed >> (r * 5)) & 31u));
         rev::shader::SetFloat(program, rows[6], (float)(last & 31u));
         rev::shader::SetVec2(program, up, center / width * 2.0f - 1.0f, 1.0f - y * 2.0f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
+}
+
+static void ApplyPreviewAssetFx(rev::shader::Program* program, const rev::runtime::AssetFxConfig& config,
+                                const ProjectData* project, float local_time) {
+    const rev::runtime::RevealEffect& fx = config.reveal;
+    auto U = [&](const char* name) { return rev::shader::GetUniformLocation(program, name); };
+    rev::shader::SetInt(program, U("u_reveal_enabled"), fx.enabled ? 1 : 0);
+    if (!fx.enabled) return;
+    float progress = fx.progress;
+    if (project && fx.curve_progress >= 0 && fx.curve_progress < project->curve_count) {
+        const rev::curve::Curve& curve = project->curves[fx.curve_progress];
+        progress = rev::curve::Evaluate(curve, curve.duration > 0.0f ? local_time / curve.duration : 0.0f);
+    }
+    progress = Clamp01(progress);
+    rev::shader::SetInt(program,U("u_reveal_type"),fx.type); rev::shader::SetFloat(program,U("u_reveal_progress"),progress);
+    rev::shader::SetInt(program,U("u_reveal_invert"),fx.invert?1:0); rev::shader::SetFloat(program,U("u_reveal_angle"),fx.angle);
+    rev::shader::SetFloat(program,U("u_reveal_softness"),fx.softness); rev::shader::SetFloat(program,U("u_reveal_scale"),fx.scale);
+    rev::shader::SetFloat(program,U("u_reveal_density"),fx.density); rev::shader::SetFloat(program,U("u_reveal_seed"),(float)fx.seed);
+    rev::shader::SetFloat(program,U("u_reveal_pixel_size"),fx.pixel_size); rev::shader::SetVec2(program,U("u_reveal_origin"),fx.origin[0],fx.origin[1]);
+    rev::shader::SetFloat(program,U("u_reveal_frequency"),fx.frequency); rev::shader::SetFloat(program,U("u_reveal_edge_width"),fx.edge_width);
+    rev::shader::SetVec4(program,U("u_reveal_edge_color"),fx.edge_color[0],fx.edge_color[1],fx.edge_color[2],fx.edge_color[3]);
+    rev::shader::SetFloat(program,U("u_reveal_edge_intensity"),fx.edge_intensity*(fx.edge_glow?1.5f:1.0f));
+    rev::shader::SetVec3(program,U("u_reveal_target_color"),fx.target_color[0],fx.target_color[1],fx.target_color[2]);
+    rev::shader::SetFloat(program,U("u_reveal_color_tolerance"),fx.color_tolerance); rev::shader::SetInt(program,U("u_reveal_rgb_channel"),fx.rgb_channel);
 }
 
 void InitializePreview(EditorContext* editor, int width, int height) {
@@ -8361,6 +9050,15 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     
     editor->preview_width = width;
     editor->preview_height = height;
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    const int preview_color_internal_format = 0x881A; // GL_RGBA16F
+    const int preview_history_internal_format = 0x881B; // GL_RGB16F
+    const unsigned int preview_color_type = GL_FLOAT;
+#else
+    const int preview_color_internal_format = GL_RGBA;
+    const int preview_history_internal_format = GL_RGB;
+    const unsigned int preview_color_type = GL_UNSIGNED_BYTE;
+#endif
     
     // Create framebuffer
     glGenFramebuffers(1, &editor->preview_fbo);
@@ -8369,7 +9067,7 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     // Create color texture
     glGenTextures(1, &editor->preview_texture);
     glBindTexture(GL_TEXTURE_2D, editor->preview_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, preview_color_internal_format, width, height, 0, GL_RGBA, preview_color_type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->preview_texture, 0); // GL_COLOR_ATTACHMENT0
@@ -8391,7 +9089,7 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glBindFramebuffer(0x8D40, editor->post_fbo);
     glGenTextures(1, &editor->post_texture);
     glBindTexture(GL_TEXTURE_2D, editor->post_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, preview_color_internal_format, width, height, 0, GL_RGBA, preview_color_type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->post_texture, 0);
@@ -8404,7 +9102,7 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glBindFramebuffer(0x8D40, editor->post_history_fbo);
     glGenTextures(1, &editor->post_history_texture);
     glBindTexture(GL_TEXTURE_2D, editor->post_history_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, preview_history_internal_format, width, height, 0, GL_RGB, preview_color_type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->post_history_texture, 0);
@@ -8417,10 +9115,14 @@ void InitializePreview(EditorContext* editor, int width, int height) {
     glBindFramebuffer(0x8D40, editor->layer_fbo);
     glGenTextures(1, &editor->layer_texture);
     glBindTexture(GL_TEXTURE_2D, editor->layer_texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, preview_color_internal_format, width, height, 0, GL_RGBA, preview_color_type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, editor->layer_texture, 0);
+    glGenRenderbuffers(1, &editor->layer_depth);
+    glBindRenderbuffer(0x8D41, editor->layer_depth);
+    glRenderbufferStorage(0x8D41, 0x81A5, width, height);
+    glFramebufferRenderbuffer(0x8D40, 0x8D00, 0x8D41, editor->layer_depth);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) {
         CleanupPreview(editor);
         return;
@@ -8458,6 +9160,38 @@ void InitializePreview(EditorContext* editor, int width, int height) {
 
     editor->mesh_shader = rev::shader::CompileFromSource(mesh_vertex_shader, mesh_fragment_shader);
     // mesh_shader failure is non-fatal — mesh cues just won't render
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    if (editor->mesh_shader && editor->project && editor->project->environment.enabled) {
+        rev::runtime::HdrImage environment_image = {};
+        if (rev::runtime::LoadRadianceHdr(editor->project->environment.asset_path, &environment_image)) {
+            glGenTextures(1, &g_preview_environment_texture);
+            glBindTexture(GL_TEXTURE_2D, g_preview_environment_texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, 0x881B, environment_image.width, environment_image.height,
+                         0, GL_RGB, GL_FLOAT, environment_image.pixels);
+            typedef void (APIENTRY *GenerateMipmapProc)(unsigned int);
+            auto generate_mipmap = (GenerateMipmapProc)wglGetProcAddress("glGenerateMipmap");
+            if (generate_mipmap) generate_mipmap(GL_TEXTURE_2D);
+        }
+        rev::runtime::FreeHdrImage(&environment_image);
+        rev::shader::Program* environment_program = (rev::shader::Program*)editor->mesh_shader;
+        rev::shader::Use(environment_program);
+        typedef void (*PFNGLACTIVETEXTUREPROC)(unsigned int texture);
+        auto activate_environment = (PFNGLACTIVETEXTUREPROC)wglGetProcAddress("glActiveTexture");
+        if (activate_environment) activate_environment(0x84C6);
+        glBindTexture(GL_TEXTURE_2D, g_preview_environment_texture);
+        rev::shader::SetInt(environment_program, rev::shader::GetUniformLocation(environment_program, "u_environment_map"), 6);
+        rev::shader::SetInt(environment_program, rev::shader::GetUniformLocation(environment_program, "u_environment_enabled"), g_preview_environment_texture ? 1 : 0);
+        rev::shader::SetFloat(environment_program, rev::shader::GetUniformLocation(environment_program, "u_environment_intensity"), editor->project->environment.intensity);
+        rev::shader::SetFloat(environment_program, rev::shader::GetUniformLocation(environment_program, "u_environment_rotation"), editor->project->environment.rotation_degrees * 0.01745329252f);
+        rev::shader::SetFloat(environment_program, rev::shader::GetUniformLocation(environment_program, "u_environment_max_lod"), g_preview_environment_texture ? 10.0f : 0.0f);
+        if (editor->project->environment.background_visible)
+            g_preview_environment_background_shader = rev::shader::CompileFromSource(preview_vertex_shader, preview_environment_background_fragment_shader);
+    }
+#endif
 
     // Create a dummy VAO so gl_VertexID-based fullscreen-quad draws are valid in
     // OpenGL 3.3 core profile (draw calls with VAO 0 are undefined behaviour).
@@ -8472,6 +9206,14 @@ void InitializePreview(EditorContext* editor, int width, int height) {
 
 void CleanupPreview(EditorContext* editor) {
     if (!editor || !editor->preview_initialized) return;
+    if (g_preview_environment_texture) {
+        glDeleteTextures(1, &g_preview_environment_texture);
+        g_preview_environment_texture = 0;
+    }
+    if (g_preview_environment_background_shader) {
+        rev::shader::DestroyProgram(g_preview_environment_background_shader);
+        g_preview_environment_background_shader = nullptr;
+    }
 
     rev::runtime::DestroyTextGlyphAtlas(&editor->preview_text_atlas);
     rev::runtime::DestroyTextGlyphAtlas(&editor->preview_scroll_atlas);
@@ -8524,6 +9266,10 @@ void CleanupPreview(EditorContext* editor) {
     if (editor->layer_texture) {
         glDeleteTextures(1, &editor->layer_texture);
         editor->layer_texture = 0;
+    }
+    if (editor->layer_depth && glDeleteRenderbuffers) {
+        glDeleteRenderbuffers(1, &editor->layer_depth);
+        editor->layer_depth = 0;
     }
     
     if (editor->preview_depth && glDeleteRenderbuffers) {
@@ -8625,6 +9371,19 @@ void RenderPreviewFrame(EditorContext* editor) {
     typedef void (*PFNGLDEPTHMASKPROC)(unsigned char flag);
     auto glDepthMask_fn = (PFNGLDEPTHMASKPROC)wglGetProcAddress("glDepthMask");
     if (glDepthMask_fn) glDepthMask_fn(0);  // GL_FALSE
+
+#ifdef HIMYM_HIGH_DETAIL_RENDER
+    if (g_preview_environment_background_shader && g_preview_environment_texture && editor->project) {
+        rev::shader::Use(g_preview_environment_background_shader);
+        rev::shader::SetFloat(g_preview_environment_background_shader, rev::shader::GetUniformLocation(g_preview_environment_background_shader,"u_warp"),0.0f);
+        rev::shader::SetInt(g_preview_environment_background_shader, rev::shader::GetUniformLocation(g_preview_environment_background_shader,"u_environment_map"),6);
+        rev::shader::SetFloat(g_preview_environment_background_shader, rev::shader::GetUniformLocation(g_preview_environment_background_shader,"u_environment_rotation"),editor->project->environment.rotation_degrees*0.01745329252f);
+        rev::shader::SetFloat(g_preview_environment_background_shader, rev::shader::GetUniformLocation(g_preview_environment_background_shader,"u_environment_exposure"),editor->project->environment.background_exposure);
+        if (glActiveTexture_preview) glActiveTexture_preview(0x84C6);
+        glBindTexture(GL_TEXTURE_2D,g_preview_environment_texture);
+        glDrawArrays(GL_TRIANGLES,0,3);
+    }
+#endif
     
     // Render shader layers first (supports stacked shader compositing with blend and order).
     if (editor->project) {
@@ -8782,7 +9541,18 @@ void RenderPreviewFrame(EditorContext* editor) {
             if (exposure < 0.0f) exposure = 0.0f;
             if (fade < 0.0f) fade = 0.0f;
 
-            if (!blend_layer) {
+            const bool asset_fx_layer = cue->asset_fx.reveal.enabled &&
+                cue->shader_pipeline_index < 0 && editor->layer_fbo && editor->layer_texture &&
+                editor->sprite_shader;
+            if (asset_fx_layer) {
+                glBindFramebuffer(0x8D40, editor->layer_fbo);
+                glViewport(0, 0, editor->preview_width, editor->preview_height);
+                glDisable(GL_BLEND);
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+
+            if (asset_fx_layer || !blend_layer) {
                 glDisable(GL_BLEND);
             } else {
                 glEnable(GL_BLEND);
@@ -8795,7 +9565,8 @@ void RenderPreviewFrame(EditorContext* editor) {
             if (cue->shader_pipeline_index >= 0 &&
                 RenderPreviewPipeline(editor, cue->shader_pipeline_index, editor->current_time,
                                       1.0f / 60.0f, (int)(editor->current_time * 60.0f),
-                                      blend_layer, cue->blend_mode, composite_opacity)) {
+                                      blend_layer, cue->blend_mode, composite_opacity,
+                                      &cue->asset_fx, elapsed_time)) {
                 return;
             }
 
@@ -8864,6 +9635,28 @@ void RenderPreviewFrame(EditorContext* editor) {
             }
 
             glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (asset_fx_layer) {
+                glBindFramebuffer(0x8D40, editor->preview_fbo);
+                glViewport(0, 0, editor->preview_width, editor->preview_height);
+                glEnable(GL_BLEND);
+                ApplyShaderLayerBlendMode(cue->blend_mode, opacity);
+                rev::shader::Program* sprite = (rev::shader::Program*)editor->sprite_shader;
+                rev::shader::Use(sprite);
+                rev::shader::SetVec2(sprite, rev::shader::GetUniformLocation(sprite, "u_position"), 0.0f, 0.0f);
+                rev::shader::SetVec2(sprite, rev::shader::GetUniformLocation(sprite, "u_size"), 1.0f, 1.0f);
+                rev::shader::SetFloat(sprite, rev::shader::GetUniformLocation(sprite, "u_rotation"), 0.0f);
+                rev::shader::SetFloat(sprite, rev::shader::GetUniformLocation(sprite, "u_opacity"), 1.0f);
+                rev::shader::SetVec3(sprite, rev::shader::GetUniformLocation(sprite, "u_color"), 1.0f, 1.0f, 1.0f);
+                rev::shader::SetVec4(sprite, rev::shader::GetUniformLocation(sprite, "u_uv_rect"), 0.0f, 0.0f, 1.0f, 1.0f);
+                rev::shader::SetFloat(sprite, rev::shader::GetUniformLocation(sprite, "u_flip_v"), 0.0f);
+                ApplyPreviewAssetFx(sprite, cue->asset_fx, editor->project, elapsed_time);
+                if (glActiveTexture_preview) glActiveTexture_preview(0x84C0u);
+                glBindTexture(GL_TEXTURE_2D, editor->layer_texture);
+                rev::shader::SetInt(sprite, rev::shader::GetUniformLocation(sprite, "u_texture"), 0);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                rev::shader::SetFloat(sprite, rev::shader::GetUniformLocation(sprite, "u_flip_v"), 1.0f);
+                rev::shader::SetInt(sprite, rev::shader::GetUniformLocation(sprite, "u_reveal_enabled"), 0);
+            }
         };
 
     // --- Unified layered draw pass ---
@@ -9430,6 +10223,7 @@ void RenderPreviewFrame(EditorContext* editor) {
                 }
 
                 unsigned int tex = 0;
+                bool delete_texture_after_draw = true;
                 float norm_w = 0, norm_h = 0, pos_x = 0, pos_y = 0, rotation = 0.0f, opacity = 1.0f;
 
                 if (item.type == 0) {
@@ -9477,8 +10271,10 @@ void RenderPreviewFrame(EditorContext* editor) {
                     snprintf(full_path, sizeof(full_path), "%s\\%s",
                              editor->project->assets_path, cue->asset_key);
                     rev::runtime::ImageTexture rt_img{};
-                    if (!rev::runtime::LoadImageTexture(full_path, &rt_img)) continue;
+                    bool cached_texture = false;
+                    if (!GetEditorImageTexture(full_path, &rt_img, &cached_texture)) continue;
                     tex    = rt_img.texture_id;
+                    delete_texture_after_draw = !cached_texture;
                     const float viewport_scale = rev::runtime::ComputeAuthoredViewportScale(
                         (float)editor->preview_width, (float)editor->preview_height);
                     norm_w = (rt_img.width  * anim_scale * viewport_scale) / editor->preview_width  * 2.0f;
@@ -9752,7 +10548,8 @@ void RenderPreviewFrame(EditorContext* editor) {
                             (float)editor->preview_width, (float)editor->preview_height,
                             0.0f, 0.0f, 9.0f, 0.0f, 0.0f, scene_time, anim_rotation, true,
                             cue->alignment,
-                            has_text_animation ? &cue->animation : nullptr, elapsed_time)) {
+                            has_text_animation ? &cue->animation : nullptr, elapsed_time,
+                            &cue->color_animation)) {
                             continue;
                         }
 
@@ -9942,7 +10739,8 @@ void RenderPreviewFrame(EditorContext* editor) {
                         anim_wave_amp, anim_wave_freq,
                         anim_wave_length,
                         anim_jitter_amp, anim_jitter_freq, elapsed_time, anim_rotation,
-                        cue->direction <= 1, rev::runtime::TextAlignmentCenter)) {
+                        cue->direction <= 1, rev::runtime::TextAlignmentCenter,
+                        nullptr, elapsed_time, &cue->color_animation)) {
                         continue;
                     }
 
@@ -9989,6 +10787,58 @@ void RenderPreviewFrame(EditorContext* editor) {
                                              item.menu->highlight_color[1], item.menu->highlight_color[2]);
                     } else {
                         rev::shader::SetVec3(sprite_prog, sp_col, 1.0f, 1.0f, 1.0f);
+                    }
+                }
+
+                // Reset for every draw; supported sprite consumers opt in below.
+                rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_enabled"), 0);
+                rev::runtime::AssetFxConfig* item_asset_fx = nullptr;
+                float asset_fx_cue_start = 0.0f;
+                if (item.type == 0) { ImageCue* cue = (ImageCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                else if (item.type == 4) { AnimatedSpriteCue* cue = (AnimatedSpriteCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                else if (item.type == 5) { PixelCue* cue = (PixelCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                else if (item.type == 6) { PixelEmitterCue* cue = (PixelEmitterCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                else if (item.type == 1) { TextCue* cue = (TextCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                else if (item.type == 3) { ScrollTextCue* cue = (ScrollTextCue*)item.cue; item_asset_fx = &cue->asset_fx; asset_fx_cue_start = cue->cue_start; }
+                if (item_asset_fx) {
+                    rev::runtime::RevealEffect& reveal = item_asset_fx->reveal;
+                    float progress = reveal.progress;
+                    float elapsed = editor->current_time - (item.scene_start_time + asset_fx_cue_start);
+                    if (reveal.curve_progress >= 0 && reveal.curve_progress < editor->project->curve_count) {
+                        rev::curve::Curve& curve = editor->project->curves[reveal.curve_progress];
+                        progress = rev::curve::Evaluate(curve, curve.duration > 0.0f ? elapsed / curve.duration : 0.0f);
+                    }
+                    if (progress < 0.0f) progress = 0.0f;
+                    if (progress > 1.0f) progress = 1.0f;
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_enabled"), reveal.enabled ? 1 : 0);
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_type"), reveal.type);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_progress"), progress);
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_invert"), reveal.invert ? 1 : 0);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_angle"), reveal.angle);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_softness"), reveal.softness);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_scale"), reveal.scale);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_density"), reveal.density);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_seed"), (float)reveal.seed);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_pixel_size"), reveal.pixel_size);
+                    rev::shader::SetVec2(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_origin"), reveal.origin[0], reveal.origin[1]);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_frequency"), reveal.frequency);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_edge_width"), reveal.edge_width);
+                    rev::shader::SetVec4(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_edge_color"),
+                        reveal.edge_color[0], reveal.edge_color[1], reveal.edge_color[2], reveal.edge_color[3]);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_edge_intensity"), reveal.edge_intensity);
+                    rev::shader::SetVec3(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_target_color"),
+                        reveal.target_color[0], reveal.target_color[1], reveal.target_color[2]);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_color_tolerance"), reveal.color_tolerance);
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_rgb_channel"), reveal.rgb_channel);
+                    if (reveal.enabled && reveal.type == rev::runtime::RevealEffectMaskTexture && reveal.mask_asset_key[0] && glActiveTexture_fn) {
+                        char mask_path[512];
+                        snprintf(mask_path, sizeof(mask_path), "%s\\%s", editor->project->assets_path, reveal.mask_asset_key);
+                        rev::runtime::ImageTexture mask_image = {}; bool cached_mask = false;
+                        if (GetEditorImageTexture(mask_path, &mask_image, &cached_mask)) {
+                            glActiveTexture_fn(0x84C1); glBindTexture(GL_TEXTURE_2D, mask_image.texture_id);
+                            rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_reveal_mask"), 1);
+                            glActiveTexture_fn(0x84C0);
+                        }
                     }
                 }
 
@@ -10085,6 +10935,8 @@ void RenderPreviewFrame(EditorContext* editor) {
                     if (sp_rot >= 0) rev::shader::SetFloat(sprite_prog, sp_rot, 0.0f);
                     if (sp_opa >= 0) rev::shader::SetFloat(sprite_prog, sp_opa, 1.0f);
                     if (sp_col >= 0) rev::shader::SetVec3(sprite_prog, sp_col, 1.0f, 1.0f, 1.0f);
+                    rev::shader::SetInt(sprite_prog,
+                        rev::shader::GetUniformLocation(sprite_prog, "u_reveal_enabled"), 0);
                     rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_flip_v"), 0.0f);
                     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                     rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_flip_v"), 1.0f);
@@ -10180,6 +11032,8 @@ void RenderPreviewFrame(EditorContext* editor) {
                         if (sp_sz >= 0) rev::shader::SetVec2(sprite_prog, sp_sz, 1.0f, 1.0f);
                         if (sp_rot >= 0) rev::shader::SetFloat(sprite_prog, sp_rot, 0.0f);
                         if (sp_opa >= 0) rev::shader::SetFloat(sprite_prog, sp_opa, 1.0f);
+                        rev::shader::SetInt(sprite_prog,
+                            rev::shader::GetUniformLocation(sprite_prog, "u_reveal_enabled"), 0);
                         rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_flip_v"), 0.0f);
                         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                         rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog, "u_flip_v"), 1.0f);
@@ -10213,11 +11067,49 @@ void RenderPreviewFrame(EditorContext* editor) {
                                               editor->current_time - item.scene_start_time,
                                               editor->preview_width, editor->preview_height, tex);
                 }
-                glDeleteTextures(1, &tex);
+                if (delete_texture_after_draw) glDeleteTextures(1, &tex);
 
             } else {
                 // Mesh (type == 2)
                 if (!mesh_prog) continue;
+                MeshCue* cue = (MeshCue*)item.cue;
+                const bool mesh_asset_fx = cue->asset_fx.reveal.enabled && editor->layer_fbo &&
+                    editor->layer_texture && editor->layer_depth && sprite_prog;
+                const unsigned int mesh_target_fbo = mesh_asset_fx ? editor->layer_fbo : editor->preview_fbo;
+                if (mesh_asset_fx) {
+                    glBindFramebuffer(0x8D40, mesh_target_fbo);
+                    glViewport(0, 0, editor->preview_width, editor->preview_height);
+                    glDisable(GL_BLEND);
+                    if (glDepthMask_mesh_fn) glDepthMask_mesh_fn(1);
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    blend_on = false;
+                    depth_on = false;
+                }
+                auto CompositeMeshAssetFx = [&]() {
+                    if (!mesh_asset_fx) return;
+                    if (glDepthMask_mesh_fn) glDepthMask_mesh_fn(1);
+                    glDisable(GL_DEPTH_TEST); depth_on = false;
+                    glBindFramebuffer(0x8D40, editor->preview_fbo);
+                    glViewport(0, 0, editor->preview_width, editor->preview_height);
+                    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); blend_on = true;
+                    rev::shader::Use(sprite_prog);
+                    rev::shader::SetVec2(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_position"),0.0f,0.0f);
+                    rev::shader::SetVec2(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_size"),1.0f,1.0f);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_rotation"),0.0f);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_opacity"),1.0f);
+                    rev::shader::SetVec3(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_color"),1.0f,1.0f,1.0f);
+                    rev::shader::SetVec4(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_uv_rect"),0.0f,0.0f,1.0f,1.0f);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_flip_v"),0.0f);
+                    ApplyPreviewAssetFx(sprite_prog, cue->asset_fx, editor->project,
+                                        editor->current_time-item.scene_start_time-cue->cue_start);
+                    if (glActiveTexture_fn) glActiveTexture_fn(0x84C0);
+                    glBindTexture(GL_TEXTURE_2D, editor->layer_texture);
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_texture"),0);
+                    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+                    rev::shader::SetFloat(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_flip_v"),1.0f);
+                    rev::shader::SetInt(sprite_prog, rev::shader::GetUniformLocation(sprite_prog,"u_reveal_enabled"),0);
+                };
                 if (glActiveTexture_fn) glActiveTexture_fn(0x84C0); // GL_TEXTURE0 for mesh material samplers
                 if (!depth_on) {
                     glEnable(0x0B71);                       // GL_DEPTH_TEST
@@ -10226,7 +11118,6 @@ void RenderPreviewFrame(EditorContext* editor) {
                 }
                 rev::shader::Use(mesh_prog);
 
-                MeshCue* cue = (MeshCue*)item.cue;
                 float opacity = rev::runtime::ComputeEffectOpacity(
                     cue->effect_type, cue->fade_in_start, cue->fade_in_end,
                     cue->fade_out_start, cue->fade_out_end, editor->current_time - item.scene_start_time);
@@ -10499,12 +11390,11 @@ void RenderPreviewFrame(EditorContext* editor) {
                                 }
 
                                 float draw_light[3] = {3.0f, 5.0f, 4.0f};
-                                float light_direction[3] = {0.0f, -1.0f, 0.0f};
-                                const bool directional_light = cue->use_imported_light &&
-                                    cached->has_imported_light && cached->imported_light_type == 1;
-                                const bool spot_light = cue->use_imported_light &&
-                                    cached->has_imported_light && cached->imported_light_type == 3;
-                                if (directional_light || spot_light) {
+                                float light_direction[3] = {-0.45f, -1.0f, -0.35f};
+                                const bool imported_light = cue->use_imported_light && cached->has_imported_light;
+                                const bool directional_light = !imported_light || cached->imported_light_type == 1;
+                                const bool spot_light = imported_light && cached->imported_light_type == 3;
+                                if (imported_light && (directional_light || spot_light)) {
                                     memcpy(light_direction, cached->imported_light_direction, sizeof(light_direction));
                                     if (node_delta_mats && cached->imported_light_node_index >= 0 &&
                                         cached->imported_light_node_index < (int)cached->imported_node_count) {
@@ -10514,17 +11404,17 @@ void RenderPreviewFrame(EditorContext* editor) {
                                         light_direction[1]=d[1]*x+d[5]*y+d[9]*z;
                                         light_direction[2]=d[2]*x+d[6]*y+d[10]*z;
                                     }
-                                    if (directional_light) {
-                                        rev::mesh::RenderDirectionalShadow(&g_preview_mesh_shadow, cached, model, light_direction);
-                                        glBindFramebuffer(0x8D40, editor->preview_fbo);
-                                        glViewport(0, 0, editor->preview_width, editor->preview_height);
-                                        rev::shader::Use(mesh_prog);
-                                    }
+                                }
+                                if (g_preview_mesh_shadows_enabled && directional_light) {
+                                    rev::mesh::RenderDirectionalShadow(&g_preview_mesh_shadow, cached, model, light_direction);
+                                    glBindFramebuffer(0x8D40, mesh_target_fbo);
+                                    glViewport(0, 0, editor->preview_width, editor->preview_height);
+                                    rev::shader::Use(mesh_prog);
                                 }
                                 rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_directional"), directional_light ? 1 : 0);
                                 rev::shader::SetVec3(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_color"), cached->imported_light_color[0], cached->imported_light_color[1], cached->imported_light_color[2]);
-                                rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_intensity"), cue->use_imported_light ? cached->imported_light_intensity : 1.0f);
-                                rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_type"), cue->use_imported_light ? cached->imported_light_type : 2);
+                                rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_intensity"), imported_light ? cached->imported_light_intensity : 1.0f);
+                                rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_type"), imported_light ? cached->imported_light_type : 1);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_range"), cached->imported_light_range);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_spot_inner"), cached->imported_light_inner_cone);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_spot_outer"), cached->imported_light_outer_cone);
@@ -10547,15 +11437,15 @@ void RenderPreviewFrame(EditorContext* editor) {
                                     }
                                 }
                                 if (mp_light >= 0) rev::shader::SetVec3(mesh_prog, mp_light, draw_light[0], draw_light[1], draw_light[2]);
-                                if (spot_light) {
+                                if (g_preview_mesh_shadows_enabled && spot_light) {
                                     rev::mesh::RenderSpotShadow(&g_preview_mesh_shadow, cached, model, draw_light,
                                         light_direction, cached->imported_light_outer_cone,
                                         cached->imported_light_range);
-                                    glBindFramebuffer(0x8D40, editor->preview_fbo);
+                                    glBindFramebuffer(0x8D40, mesh_target_fbo);
                                     glViewport(0, 0, editor->preview_width, editor->preview_height);
                                     rev::shader::Use(mesh_prog);
                                 }
-                                rev::mesh::BindDirectionalShadow((directional_light || spot_light) ? &g_preview_mesh_shadow : nullptr, mesh_prog);
+                                rev::mesh::BindDirectionalShadow((g_preview_mesh_shadows_enabled && (directional_light || spot_light)) ? &g_preview_mesh_shadow : nullptr, mesh_prog);
 
                                 float camera_eye[3] = {0.0f, 0.0f, 5.0f};
                                 float camera_center[3] = {0.0f, 0.0f, 0.0f};
@@ -10723,6 +11613,7 @@ void RenderPreviewFrame(EditorContext* editor) {
                                     rev::mesh::Render(cached, -1);
                                 }
                                 delete[] node_delta_mats;
+                                CompositeMeshAssetFx();
                                 continue;
                             }
                             // Extract textures to assets folder
@@ -10836,12 +11727,11 @@ void RenderPreviewFrame(EditorContext* editor) {
                                 }
                                 
                                 float draw_light[3] = {3.0f, 5.0f, 4.0f};
-                                float light_direction[3] = {0.0f, -1.0f, 0.0f};
-                                const bool directional_light = cue->use_imported_light &&
-                                    mesh->has_imported_light && mesh->imported_light_type == 1;
-                                const bool spot_light = cue->use_imported_light &&
-                                    mesh->has_imported_light && mesh->imported_light_type == 3;
-                                if (directional_light || spot_light) {
+                                float light_direction[3] = {-0.45f, -1.0f, -0.35f};
+                                const bool imported_light = cue->use_imported_light && mesh->has_imported_light;
+                                const bool directional_light = !imported_light || mesh->imported_light_type == 1;
+                                const bool spot_light = imported_light && mesh->imported_light_type == 3;
+                                if (imported_light && (directional_light || spot_light)) {
                                     memcpy(light_direction, mesh->imported_light_direction, sizeof(light_direction));
                                     if (node_delta_mats && mesh->imported_light_node_index >= 0 &&
                                         mesh->imported_light_node_index < (int)mesh->imported_node_count) {
@@ -10851,17 +11741,17 @@ void RenderPreviewFrame(EditorContext* editor) {
                                         light_direction[1]=d[1]*x+d[5]*y+d[9]*z;
                                         light_direction[2]=d[2]*x+d[6]*y+d[10]*z;
                                     }
-                                    if (directional_light) {
-                                        rev::mesh::RenderDirectionalShadow(&g_preview_mesh_shadow, mesh, model, light_direction);
-                                        glBindFramebuffer(0x8D40, editor->preview_fbo);
-                                        glViewport(0, 0, editor->preview_width, editor->preview_height);
-                                        rev::shader::Use(mesh_prog);
-                                    }
+                                }
+                                if (g_preview_mesh_shadows_enabled && directional_light) {
+                                    rev::mesh::RenderDirectionalShadow(&g_preview_mesh_shadow, mesh, model, light_direction);
+                                    glBindFramebuffer(0x8D40, editor->preview_fbo);
+                                    glViewport(0, 0, editor->preview_width, editor->preview_height);
+                                    rev::shader::Use(mesh_prog);
                                 }
                                 rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_directional"), directional_light ? 1 : 0);
                                 rev::shader::SetVec3(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_color"), mesh->imported_light_color[0], mesh->imported_light_color[1], mesh->imported_light_color[2]);
-                                rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_intensity"), cue->use_imported_light ? mesh->imported_light_intensity : 1.0f);
-                                rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_type"), cue->use_imported_light ? mesh->imported_light_type : 2);
+                                rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_intensity"), imported_light ? mesh->imported_light_intensity : 1.0f);
+                                rev::shader::SetInt(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_type"), imported_light ? mesh->imported_light_type : 1);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_light_range"), mesh->imported_light_range);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_spot_inner"), mesh->imported_light_inner_cone);
                                 rev::shader::SetFloat(mesh_prog, rev::shader::GetUniformLocation(mesh_prog, "u_spot_outer"), mesh->imported_light_outer_cone);
@@ -10942,7 +11832,7 @@ void RenderPreviewFrame(EditorContext* editor) {
                                     glUniformMatrix4fv(mp_proj, 1, 0, animated_proj_mat);
                                 }
                                 if (mp_light >= 0) rev::shader::SetVec3(mesh_prog, mp_light, draw_light[0], draw_light[1], draw_light[2]);
-                                if (spot_light) {
+                                if (g_preview_mesh_shadows_enabled && spot_light) {
                                     rev::mesh::RenderSpotShadow(&g_preview_mesh_shadow, mesh, model, draw_light,
                                         light_direction, mesh->imported_light_outer_cone,
                                         mesh->imported_light_range);
@@ -10950,7 +11840,7 @@ void RenderPreviewFrame(EditorContext* editor) {
                                     glViewport(0, 0, editor->preview_width, editor->preview_height);
                                     rev::shader::Use(mesh_prog);
                                 }
-                                rev::mesh::BindDirectionalShadow((directional_light || spot_light) ? &g_preview_mesh_shadow : nullptr, mesh_prog);
+                                rev::mesh::BindDirectionalShadow((g_preview_mesh_shadows_enabled && (directional_light || spot_light)) ? &g_preview_mesh_shadow : nullptr, mesh_prog);
 
                                 int loc_has_tex = rev::shader::GetUniformLocation(mesh_prog, "u_has_texture");
                                 int loc_tex = rev::shader::GetUniformLocation(mesh_prog, "u_base_color_texture");
@@ -11065,7 +11955,33 @@ void RenderPreviewFrame(EditorContext* editor) {
                 }
                 if (mesh) {
                     if (!mesh_uploaded) rev::mesh::UploadToGPU(mesh);
-                    // Procedural meshes don't have textures
+                    // Procedural meshes use the editor's default directional light.
+                    // The glTF branch sets these uniforms from imported light data,
+                    // but shader uniforms default to zero for this separate branch.
+                    const float light_direction[3] = {-0.45f, -1.0f, -0.35f};
+                    if (g_preview_mesh_shadows_enabled)
+                        rev::mesh::RenderDirectionalShadow(
+                            &g_preview_mesh_shadow, mesh, model, light_direction);
+                    glBindFramebuffer(0x8D40, mesh_target_fbo);
+                    glViewport(0, 0, editor->preview_width, editor->preview_height);
+                    rev::shader::Use(mesh_prog);
+                    rev::shader::SetInt(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_directional"), 1);
+                    rev::shader::SetVec3(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_direction"),
+                        light_direction[0], light_direction[1], light_direction[2]);
+                    rev::shader::SetVec3(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_color"),
+                        1.0f, 1.0f, 1.0f);
+                    rev::shader::SetFloat(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_intensity"), 1.0f);
+                    rev::shader::SetInt(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_type"), 1);
+                    rev::shader::SetFloat(mesh_prog,
+                        rev::shader::GetUniformLocation(mesh_prog, "u_light_range"), 0.0f);
+                    rev::mesh::BindDirectionalShadow(g_preview_mesh_shadows_enabled ? &g_preview_mesh_shadow : nullptr, mesh_prog);
+
+                    // Procedural meshes don't have textures.
                     if (mp_light >= 0) rev::shader::SetVec3(mesh_prog, mp_light, 3.0f, 5.0f, 4.0f);
                     int loc_has_tex = rev::shader::GetUniformLocation(mesh_prog, "u_has_texture");
                     if (blend_on) { glDisable(GL_BLEND); blend_on = false; }
@@ -11075,6 +11991,7 @@ void RenderPreviewFrame(EditorContext* editor) {
                     rev::mesh::Render(mesh, -1);
                     if (!mesh_owned_by_cache) rev::mesh::DestroyMesh(mesh);
                 }
+                CompositeMeshAssetFx();
             }
         }
 
@@ -11085,6 +12002,41 @@ void RenderPreviewFrame(EditorContext* editor) {
             glDisable(0x0B71); // GL_DEPTH_TEST
         }
     }
+    }
+
+    // Apply Asset FX to the complete scene before its established post stack.
+    if (editor->project && editor->sprite_shader && editor->layer_fbo && editor->layer_texture) {
+        float fx_scene_start = 0.0f;
+        for (int scene_index = 0; scene_index < editor->project->scene_count; ++scene_index) {
+            SceneBlock& scene = editor->project->scenes[scene_index];
+            if (editor->current_time >= fx_scene_start && editor->current_time < fx_scene_start + scene.duration &&
+                scene.scene_asset_fx.reveal.enabled) {
+                rev::shader::Program* sprite = (rev::shader::Program*)editor->sprite_shader;
+                glBindFramebuffer(0x8D40, editor->layer_fbo); glViewport(0,0,editor->preview_width,editor->preview_height);
+                glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
+                rev::shader::Use(sprite);
+                rev::shader::SetVec2(sprite,rev::shader::GetUniformLocation(sprite,"u_position"),0,0);
+                rev::shader::SetVec2(sprite,rev::shader::GetUniformLocation(sprite,"u_size"),1,1);
+                rev::shader::SetFloat(sprite,rev::shader::GetUniformLocation(sprite,"u_rotation"),0);
+                rev::shader::SetFloat(sprite,rev::shader::GetUniformLocation(sprite,"u_opacity"),1);
+                rev::shader::SetVec3(sprite,rev::shader::GetUniformLocation(sprite,"u_color"),1,1,1);
+                rev::shader::SetVec4(sprite,rev::shader::GetUniformLocation(sprite,"u_uv_rect"),0,0,1,1);
+                rev::shader::SetFloat(sprite,rev::shader::GetUniformLocation(sprite,"u_flip_v"),0);
+                ApplyPreviewAssetFx(sprite,scene.scene_asset_fx,editor->project,editor->current_time-fx_scene_start);
+                typedef void (APIENTRY *PFNGLACTIVETEXTUREPROC)(unsigned int);
+                auto activate = (PFNGLACTIVETEXTUREPROC)wglGetProcAddress("glActiveTexture");
+                if (activate) activate(0x84C0); glBindTexture(GL_TEXTURE_2D,editor->preview_texture);
+                rev::shader::SetInt(sprite,rev::shader::GetUniformLocation(sprite,"u_texture"),0);
+                glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+                glBindFramebuffer(0x8D40,editor->preview_fbo); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                rev::shader::SetInt(sprite,rev::shader::GetUniformLocation(sprite,"u_reveal_enabled"),0);
+                glBindTexture(GL_TEXTURE_2D,editor->layer_texture); glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+                glDisable(GL_BLEND); rev::shader::SetFloat(sprite,rev::shader::GetUniformLocation(sprite,"u_flip_v"),1);
+                break;
+            }
+            fx_scene_start += scene.duration;
+        }
     }
 
     // Apply scene-level post-production after the complete layered scene draw.
@@ -11503,6 +12455,13 @@ void RenderPreviewPanel(EditorContext* editor) {
         ReloadEditorAssets(editor);
     }
     ImGui::SameLine();
+    ImGui::Text("%.1f FPS (%.2f ms)", ImGui::GetIO().Framerate,
+                ImGui::GetIO().Framerate > 0.0f ? 1000.0f / ImGui::GetIO().Framerate : 0.0f);
+    if (ImGui::Checkbox("High Quality 3D Shadows##preview", &g_preview_mesh_shadows_enabled)) {
+        rev::mesh::DestroyShadowMap(&g_preview_mesh_shadow);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("Off is faster while authoring; final HIGH_DETAIL output still uses shadows.");
     
     // Show duration info
     float display_duration = editor->project->total_duration;
@@ -11590,6 +12549,34 @@ void RenderPreviewPanel(EditorContext* editor) {
         // proportional result as the final product at every panel size.
         ImVec2 image_min = ImGui::GetCursorScreenPos();
         ImGui::Image((ImTextureID)(intptr_t)preview_display_texture, ImVec2(w, h), ImVec2(0, 1), ImVec2(1, 0));
+        if (editor->shader_palette_picker_target != 0) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const ImVec2 mouse = ImGui::GetMousePos();
+            const bool over_preview = mouse.x >= image_min.x && mouse.x < image_min.x + w &&
+                                      mouse.y >= image_min.y && mouse.y < image_min.y + h;
+            if (over_preview && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const int pixel_x = (int)((mouse.x - image_min.x) * editor->preview_width / w);
+                const int pixel_y = editor->preview_height - 1 -
+                    (int)((mouse.y - image_min.y) * editor->preview_height / h);
+                unsigned char rgba[4] = {};
+                typedef void (APIENTRY *PFNGLBINDFRAMEBUFFERPROC)(unsigned int target, unsigned int framebuffer);
+                auto bind_framebuffer =
+                    (PFNGLBINDFRAMEBUFFERPROC)wglGetProcAddress("glBindFramebuffer");
+                if (bind_framebuffer) {
+                    bind_framebuffer(0x8D40, editor->post_frame_rendered ? editor->post_fbo : editor->preview_fbo);
+                    glReadPixels(pixel_x, pixel_y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                    bind_framebuffer(0x8D40, 0);
+                    ColorRGB* target = editor->shader_palette_picker_target == 1 ? &editor->editing_shader.palette_low :
+                                       editor->shader_palette_picker_target == 2 ? &editor->editing_shader.palette_mid :
+                                                                                  &editor->editing_shader.palette_high;
+                    target->r = rgba[0] / 255.0f;
+                    target->g = rgba[1] / 255.0f;
+                    target->b = rgba[2] / 255.0f;
+                    editor->shader_palette_picker_target = 0;
+                    editor->shader_palette_picker_apply_pending = true;
+                }
+            }
+        }
         ImDrawList* draw_list = ImGui::GetWindowDrawList();
         float scene_start = 0.0f;
         for (int scene_index = 0; scene_index < editor->project->scene_count; ++scene_index) {
@@ -11720,6 +12707,7 @@ void ResetShaderValues(ShaderCue* cue) {
     cue->curve_opacity = -1;
     cue->curve_exposure_ramp = -1;
     cue->curve_fade_ramp = -1;
+    rev::runtime::InitializeAssetFxConfig(&cue->asset_fx);
 }
 
 }  // namespace editor

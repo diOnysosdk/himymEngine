@@ -1,5 +1,16 @@
 # Scene Block Editor Guide
 
+Text, Scroll Text, and Shader Text cues share a **Color Fade / Sweep** section.
+Its gradient editor supports up to eight positioned color stops with immediate
+color pickers and a live animated strip. The gradient combines cue-local time
+and glyph position using Linear, Sine, Cosine, Triangle, or Saw waveforms.
+Authors can independently reverse time, sweep left-to-right, right-to-left,
+top-to-bottom, or bottom-to-top, and select Clamp, Loop, or Ping-Pong playback.
+Speed controls temporal cycles, Spatial Cycles controls repetition across the
+text, Phase offsets the pattern, and Amount scales the blend. The feature
+defaults off and persists through project JSON and backward-compatible
+`textcolor:` / `textgradient:` suffixes in `cues.txt`.
+
 Text cues expose an **Alignment** selector with Left, Center, and Right options. The cue's `x` position acts as the selected alignment anchor: left edge, center, or right edge. Existing projects without the field load as Center.
 
 When **Loop Intro** is enabled, preview and exported runtime wrap at the project's total scene duration. Cue end times beyond that duration do not extend the loop; they are useful for persistent layers but cannot prevent text or shader cues from restarting on the next pass.
@@ -9,6 +20,12 @@ authored against the editor's 1920x1080 canvas. Windowed runtime sizes such as
 960x540 scale source-image dimensions, glyph size, pixel-based shader-text
 speed, atlas travel, and baked scroll sprites uniformly; normalized anchors
 keep the same composition placement.
+
+Text and Scroll Text glyph atlases are rasterized internally at 2x resolution
+with grid-fitted antialiasing. Their exported metrics remain in authored
+1920x1080 pixels, so the sharper atlas does not change alignment, spacing,
+scroll distance, or animation timing. Re-export a project to regenerate older
+packed glyph atlases at the higher quality.
 
 For Shadertoy pipeline cues, **Opacity**, an assigned opacity curve, and the
 cue's fade-in/fade-out envelope are combined by the compositor. This works for

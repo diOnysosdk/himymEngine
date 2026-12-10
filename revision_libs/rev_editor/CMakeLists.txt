@@ -63,6 +63,10 @@ target_link_libraries(rev_editor PUBLIC
     imgui
 )
 
+if(HIMYM_3D_PIPELINE STREQUAL "HIGH_DETAIL")
+    target_compile_definitions(rev_editor PRIVATE HIMYM_HIGH_DETAIL_RENDER)
+endif()
+
 if(WIN32)
     target_link_libraries(rev_editor PUBLIC winmm)
 endif()
