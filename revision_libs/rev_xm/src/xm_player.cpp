@@ -1,7 +1,6 @@
 #include "rev_xm.h"
 #include <cstring>
 #include <cmath>
-#include <mutex>
 
 #ifdef _MSC_VER
 #include <malloc.h>  // For alloca on MSVC
@@ -17,6 +16,14 @@ extern "C" {
 
 namespace rev {
 namespace xm {
+
+struct PlayerLockGuard {
+    PlayerMutex& mutex;
+    explicit PlayerLockGuard(PlayerMutex& value) : mutex(value) { mutex.lock(); }
+    ~PlayerLockGuard() { mutex.unlock(); }
+    PlayerLockGuard(const PlayerLockGuard&) = delete;
+    PlayerLockGuard& operator=(const PlayerLockGuard&) = delete;
+};
 
 static float Clamp(float value, float low, float high) {
     return value < low ? low : (value > high ? high : value);
@@ -98,7 +105,9 @@ Player* CreatePlayer(const void* xm_data, size_t xm_size, int sample_rate) {
     }
     
     // Set sample rate
+#if XM_SAMPLE_RATE == 0
     xm_set_sample_rate(ctx, (uint16_t)sample_rate);
+#endif
     
     // Create player
     Player* player = new Player();
@@ -128,7 +137,7 @@ void DestroyPlayer(Player* player) {
     if (!player) return;
 
     {
-        std::lock_guard<std::mutex> lock(player->mutex);
+        PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
         if (player->context) {
@@ -147,7 +156,7 @@ void DestroyPlayer(Player* player) {
 void Update(Player* player, float* output, int frame_count) {
     if (!player || !output) return;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
@@ -163,7 +172,7 @@ void Update(Player* player, float* output, int frame_count) {
 
 void SetAudioEffects(Player* player, const rev::runtime::AudioEffects* effects) {
     if (!player || !effects) return;
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     const bool compressor_started = !player->effects.compressor_enabled && effects->compressor_enabled;
     const bool eq_started = !player->effects.eq_enabled && effects->eq_enabled;
     player->effects = *effects;
@@ -177,11 +186,26 @@ void SetAudioEffects(Player* player, const rev::runtime::AudioEffects* effects) 
 void SetPosition(Player* player, int pattern, int row) {
     if (!player) return;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
-        xm_seek((xm_context_t*)player->context, (uint8_t)pattern, (uint8_t)row, 0);
+        if (pattern == 0 && row == 0) {
+            // xm_seek deliberately preserves channel and effect memory. That can
+            // leave a note sustaining on one channel when an intro/menu/music
+            // loop restarts. A start-of-song request needs a clean tracker state.
+            xm_reset_context((xm_context_t*)player->context);
+            // With XM_SAMPLE_RATE=0 the rate is runtime state, and libxm's full
+            // reset clears it along with the channel state.
+#if XM_SAMPLE_RATE == 0
+            xm_set_sample_rate((xm_context_t*)player->context, (uint16_t)player->sample_rate);
+#endif
+            player->compressor_gain = 0.0f;
+            player->eq_low[0] = player->eq_low[1] = 0.0f;
+            player->eq_high[0] = player->eq_high[1] = 0.0f;
+        } else {
+            xm_seek((xm_context_t*)player->context, (uint8_t)pattern, (uint8_t)row, 0);
+        }
         return;
     }
 #endif
@@ -192,7 +216,7 @@ void SetPosition(Player* player, int pattern, int row) {
 int GetPosition(Player* player) {
     if (!player) return 0;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
@@ -206,7 +230,7 @@ int GetPosition(Player* player) {
 bool IsFinished(Player* player) {
     if (!player) return true;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
@@ -220,7 +244,7 @@ bool IsFinished(Player* player) {
 int GetPatternCount(Player* player) {
     if (!player) return 0;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
@@ -234,7 +258,7 @@ int GetPatternCount(Player* player) {
 int GetChannelCount(Player* player) {
     if (!player) return 0;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {
@@ -248,7 +272,7 @@ int GetChannelCount(Player* player) {
 float GetDuration(Player* player) {
     if (!player) return 0.0f;
 
-    std::lock_guard<std::mutex> lock(player->mutex);
+    PlayerLockGuard lock(player->mutex);
     
 #ifdef REV_XM_ENABLED
     if (player->context) {

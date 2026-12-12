@@ -6,9 +6,14 @@
 #include <mutex>
 #include <string>
 #include <windows.h>
+extern "C" {
+#include <xm.h>
+}
 
 namespace rev {
 namespace pack {
+
+static constexpr int kMaxPackedShaderPipelines = 64; // rev_runtime contract
 
 // ---------------------------------------------------------------------------
 // CRC32 (ISO 3309 table)
@@ -197,6 +202,36 @@ static bool ParseAssetLine(const char* line, char* key_out, char* path_out) {
     return key_out[0] != '\0' && path_out[0] != '\0';
 }
 
+static bool IsTrackerModulePath(const char* path) {
+    if (!path) return false;
+    const char* extension = strrchr(path, '.');
+    return extension && (_stricmp(extension, ".xm") == 0 ||
+                         _stricmp(extension, ".mod") == 0 ||
+                         _stricmp(extension, ".s3m") == 0);
+}
+
+static bool ParseShaderCueTextureAsset(const char* line, int cue_index, int map_index,
+                                       char* key_out, char* path_out) {
+    if (!line || map_index < 0 || map_index >= 4) return false;
+    const int target_field = 63 + map_index;
+    const char* field = line;
+    for (int field_index = 0; field_index < target_field; ++field_index) {
+        field = strchr(field, '|');
+        if (!field) return false;
+        ++field;
+    }
+    const char* end = strchr(field, '|');
+    if (!end) end = field + strcspn(field, "\r\n");
+    while (end > field && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    const size_t length = (size_t)(end - field);
+    if (length == 0 || (length == 1 && field[0] == '-')) return false;
+    snprintf(key_out, 128, "shader_cue_%d_channel_%d", cue_index, map_index);
+    const size_t copy_length = length < 511 ? length : 511;
+    memcpy(path_out, field, copy_length);
+    path_out[copy_length] = '\0';
+    return true;
+}
+
 // Parse a [mesh_cues] line: asset_key|asset_path|mesh_type|...
 // Returns true only for mesh_type == 4 (external glTF/GLB).
 static bool ParseMeshAssetLine(const char* line, char* key_out, char* path_out) {
@@ -233,6 +268,31 @@ static bool ParseMeshAssetLine(const char* line, char* key_out, char* path_out) 
     return key_out[0] != '\0' && path_out[0] != '\0';
 }
 
+static bool ParseShaderPipelineAssetLine(const char* line, bool channel_row,
+                                         char* key_out, char* path_out,
+                                         int* pipeline_out = nullptr) {
+    int pipeline = -1, pass = -1, channel = -1, value = 0;
+    float scale = 1.0f;
+    char path[512] = {};
+    int parsed = channel_row
+        ? sscanf_s(line, "%d|%d|%d|%d|%511[^\r\n]", &pipeline, &pass, &channel,
+                   &value, path, (unsigned)_countof(path))
+        : sscanf_s(line, "%d|%d|%d|%f|%511[^\r\n]", &pipeline, &pass, &value,
+                   &scale, path, (unsigned)_countof(path));
+    if (parsed != 5 || pipeline < 0 || pass < 0 || !path[0] || strcmp(path, "-") == 0)
+        return false;
+    if (pipeline_out) *pipeline_out = pipeline;
+    if (channel_row) {
+        if (value != 1 || channel < 0) return false; // ShaderChannelTexture
+        snprintf(key_out, 128, "shader_pipeline_%d_pass_%d_channel_%d", pipeline, pass, channel);
+    } else {
+        if (!value) return false; // disabled pass
+        snprintf(key_out, 128, "shader_pipeline_%d_pass_%d_source", pipeline, pass);
+    }
+    strncpy_s(path_out, 512, path, _TRUNCATE);
+    return true;
+}
+
 static void WriteCString(FILE* f, const char* text) {
     fputc('"', f);
     for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); p && *p; ++p) {
@@ -255,29 +315,118 @@ static int ParseMeshType(const char* line) {
     return second ? atoi(second + 1) : -1;
 }
 
+static int ParsePixelEmitterVisualSource(const char* line) {
+    if (!line) return -1;
+    const char* first = strchr(line, '|');
+    const char* second = first ? strchr(first + 1, '|') : nullptr;
+    return second ? atoi(second + 1) : -1;
+}
+
 struct ProjectFeatures {
     bool xm;
+    bool audio_file;
     bool pixel;
     bool particles;
     bool mesh;
     bool gltf;
+    bool image;
+    bool text;
+    bool image_decoder;
     bool animated_sprite;
     bool scroll_text;
+    bool shader_text;
 };
+
+struct PackedXmFeatures {
+    unsigned long long disabled_effects;
+    unsigned long long disabled_volume_effects;
+    unsigned long long disabled_features;
+    int panning_type;
+    int module_count;
+    bool valid;
+};
+
+static bool ParseXmAnalyzeValue(const char* text, const char* key,
+                                unsigned long long* value) {
+    const char* field = strstr(text, key);
+    if (!field) return false;
+    field += strlen(key);
+    char* end = nullptr;
+    *value = _strtoui64(field, &end, 0);
+    return end && end != field;
+}
+
+static bool AnalyzePackedXm(const unsigned char* data, size_t size,
+                            PackedXmFeatures* features) {
+    if (!features) return false;
+    if (features->module_count != 0) {
+        ++features->module_count;
+        features->valid = false;
+        return true;
+    }
+    features->module_count = 1;
+    features->valid = false;
+    if (!data || !size || size > UINT32_MAX) return false;
+    xm_prescan_data_t* prescan = (xm_prescan_data_t*)malloc(XM_PRESCAN_DATA_SIZE);
+    if (!prescan) return false;
+    if (!xm_prescan_module((const char*)data, (uint32_t)size, prescan)) {
+        free(prescan);
+        return false;
+    }
+    const uint32_t context_size = xm_size_for_context(prescan);
+    char* context_memory = (char*)malloc(context_size);
+    xm_context_t* context = context_memory
+        ? xm_create_context(context_memory, prescan, (const char*)data, (uint32_t)size)
+        : nullptr;
+    free(prescan);
+    if (!context) {
+        free(context_memory);
+        return false;
+    }
+    char* output = (char*)malloc(XM_ANALYZE_OUTPUT_SIZE);
+    if (!output) {
+        free(context_memory);
+        return false;
+    }
+    xm_analyze(context, output);
+    unsigned long long effects = 0, volume_effects = 0, module_features = 0;
+    unsigned long long panning = 0;
+    const bool ok =
+        ParseXmAnalyzeValue(output, "XM_DISABLED_EFFECTS=", &effects) &&
+        ParseXmAnalyzeValue(output, "XM_DISABLED_VOLUME_EFFECTS=", &volume_effects) &&
+        ParseXmAnalyzeValue(output, "XM_DISABLED_FEATURES=", &module_features) &&
+        ParseXmAnalyzeValue(output, "XM_PANNING_TYPE=", &panning);
+    free(output);
+    free(context_memory);
+    if (!ok || panning > 9) return false;
+
+    features->disabled_effects = effects;
+    features->disabled_volume_effects = volume_effects;
+    features->disabled_features = module_features;
+    features->panning_type = (int)panning;
+    features->valid = true;
+    return true;
+}
 
 static void WriteProjectFeatures(FILE* header, const ProjectFeatures& features) {
     fprintf(header, "// Project-derived packed-runtime feature manifest.\n");
     fprintf(header, "#define HIMYM_USE_XM %d\n", features.xm ? 1 : 0);
+    fprintf(header, "#define HIMYM_USE_AUDIO_FILE %d\n", features.audio_file ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_PIXEL %d\n", features.pixel ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_PARTICLES %d\n", features.particles ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_MESH %d\n", features.mesh ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_GLTF %d\n", features.gltf ? 1 : 0);
+    fprintf(header, "#define HIMYM_USE_IMAGE %d\n", features.image ? 1 : 0);
+    fprintf(header, "#define HIMYM_USE_TEXT %d\n", features.text ? 1 : 0);
+    fprintf(header, "#define HIMYM_USE_IMAGE_DECODER %d\n", features.image_decoder ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_ANIMATED_SPRITE %d\n", features.animated_sprite ? 1 : 0);
     fprintf(header, "#define HIMYM_USE_SCROLL_TEXT %d\n\n", features.scroll_text ? 1 : 0);
+    fprintf(header, "#define HIMYM_USE_SHADER_TEXT %d\n\n", features.shader_text ? 1 : 0);
 }
 
 static bool WriteProjectFeatureCMake(const char* output_header,
-                                     const ProjectFeatures& features) {
+                                     const ProjectFeatures& features,
+                                     const PackedXmFeatures& xm_features) {
     char output_dir[640] = {};
     GetDirectoryOfPath(output_header, output_dir, sizeof(output_dir));
     char feature_path[768] = {};
@@ -291,12 +440,23 @@ static bool WriteProjectFeatureCMake(const char* output_header,
     if (!feature_file) return false;
     fprintf(feature_file, "# Generated by rev_pack. DO NOT EDIT.\n");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_XM %s)\n", features.xm ? "ON" : "OFF");
+    fprintf(feature_file, "set(HIMYM_PACKED_USE_AUDIO_FILE %s)\n", features.audio_file ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_PIXEL %s)\n", features.pixel ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_PARTICLES %s)\n", features.particles ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_MESH %s)\n", features.mesh ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_GLTF %s)\n", features.gltf ? "ON" : "OFF");
+    fprintf(feature_file, "set(HIMYM_PACKED_USE_IMAGE %s)\n", features.image ? "ON" : "OFF");
+    fprintf(feature_file, "set(HIMYM_PACKED_USE_TEXT %s)\n", features.text ? "ON" : "OFF");
+    fprintf(feature_file, "set(HIMYM_PACKED_USE_IMAGE_DECODER %s)\n", features.image_decoder ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_ANIMATED_SPRITE %s)\n", features.animated_sprite ? "ON" : "OFF");
     fprintf(feature_file, "set(HIMYM_PACKED_USE_SCROLL_TEXT %s)\n", features.scroll_text ? "ON" : "OFF");
+    fprintf(feature_file, "set(HIMYM_PACKED_USE_SHADER_TEXT %s)\n", features.shader_text ? "ON" : "OFF");
+    if (features.xm && xm_features.valid && xm_features.module_count == 1) {
+        fprintf(feature_file, "set(HIMYM_PACKED_XM_DISABLED_EFFECTS \"0x%llX\")\n", xm_features.disabled_effects);
+        fprintf(feature_file, "set(HIMYM_PACKED_XM_DISABLED_VOLUME_EFFECTS \"0x%llX\")\n", xm_features.disabled_volume_effects);
+        fprintf(feature_file, "set(HIMYM_PACKED_XM_DISABLED_FEATURES \"0x%llX\")\n", xm_features.disabled_features);
+        fprintf(feature_file, "set(HIMYM_PACKED_XM_PANNING_TYPE %d)\n", xm_features.panning_type);
+    }
     fclose(feature_file);
     return true;
 }
@@ -574,21 +734,59 @@ PackResult PackAssets(const char* cues_path,
     AssetRef refs[kMaxAssets];
     int ref_count = 0;
     ProjectFeatures features = {};
-    bool in_shader = false, in_post_effect = false, in_scene_post_effect = false, in_image = false, in_music = false, in_mesh = false, in_text = false, in_scroll_text = false, in_animated_sprite = false, in_pixel = false, in_pixel_emitter = false;
+    PackedXmFeatures xm_features = {};
+    bool in_shader = false, in_shader_pipeline_cue = false,
+         in_shader_pipeline_pass = false, in_shader_pipeline_channel = false,
+         in_post_effect = false, in_scene_post_effect = false, in_image = false,
+         in_music = false, in_mesh = false, in_text = false, in_scroll_text = false,
+         in_shader_text = false,
+         in_animated_sprite = false, in_pixel = false, in_pixel_emitter = false,
+         in_scene_menu = false;
     bool shader_ids[64] = {};
+    bool used_shader_pipelines[kMaxPackedShaderPipelines] = {};
     bool post_effect_ids[23] = {};
+    int shader_cue_index = 0;
     shader_ids[0] = true; // Runtime fallback when a project has no shader cue.
     char line[8192];
+    bool environment_enabled = false;
+    char environment_key[128] = {};
+    char environment_path[512] = {};
+
+    auto CollectRevealMaskAsset = [&](const char* cue_line, const char* base_asset_path) {
+        if (!cue_line || !base_asset_path || !base_asset_path[0] || ref_count >= kMaxAssets) return;
+        const char* reveal = strstr(cue_line, "|reveal:");
+        if (!reveal) return;
+        const char* mask = reveal;
+        for (int field = 0; field < 11 && mask; ++field) mask = strchr(mask + 1, ',');
+        if (!mask || !mask[1] || mask[1] == '-' || mask[1] == '|') return;
+        features.image = true;
+        ++mask;
+        size_t length = strcspn(mask, "|\r\n");
+        if (length >= sizeof(refs[ref_count].key)) length = sizeof(refs[ref_count].key) - 1;
+        strncpy_s(refs[ref_count].key, mask, length);
+        strncpy_s(refs[ref_count].path, base_asset_path, _TRUNCATE);
+        char* slash = strrchr(refs[ref_count].path, '/');
+        char* backslash = strrchr(refs[ref_count].path, '\\');
+        if (backslash && (!slash || backslash > slash)) slash = backslash;
+        if (slash) strcpy_s(slash + 1, sizeof(refs[ref_count].path) - (size_t)(slash + 1 - refs[ref_count].path), refs[ref_count].key);
+        else strncpy_s(refs[ref_count].path, refs[ref_count].key, _TRUNCATE);
+        ++ref_count;
+    };
 
     while (fgets(line, sizeof(line), cues)) {
         char* s = line;
         while (*s == ' ' || *s == '\t') s++;
         if (s[0] == '[') {
             in_shader = in_post_effect = in_scene_post_effect = false;
-            in_image = in_music = in_mesh = in_text = in_scroll_text = false;
+            in_shader_pipeline_cue = in_shader_pipeline_pass = in_shader_pipeline_channel = false;
+            in_image = in_music = in_mesh = in_text = in_scroll_text = in_shader_text = false;
             in_animated_sprite = in_pixel = in_pixel_emitter = false;
+            in_scene_menu = false;
         }
         if (strstr(s, "[shader_cues]"))      { in_shader = true; in_post_effect = false; in_scene_post_effect = false; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
+        if (strstr(s, "[shader_pipeline_cues]")) { in_shader_pipeline_cue = true; continue; }
+        if (strstr(s, "[shader_pipeline_passes]")) { in_shader_pipeline_pass = true; continue; }
+        if (strstr(s, "[shader_pipeline_channels]")) { in_shader_pipeline_channel = true; continue; }
         if (strstr(s, "[post_effects]"))     { in_shader = false; in_post_effect = true; in_scene_post_effect = false; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (strstr(s, "[scene_layer_post_effects]")) { in_shader = false; in_post_effect = false; in_scene_post_effect = true; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (strstr(s, "[image_cues]"))       { in_shader = false; in_image = true;  in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
@@ -599,11 +797,52 @@ PackResult PackAssets(const char* cues_path,
         if (strstr(s, "[mesh_cues]"))        { in_shader = false; in_image = false; in_music = false; in_mesh = true;  in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (strstr(s, "[text_cues]"))        { in_shader = false; in_image = false; in_music = false; in_mesh = false; in_text = true;  in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (strstr(s, "[scroll_text_cues]")) { in_shader = false; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = true;  in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
+        if (strstr(s, "[shader_text_cues]")) { in_shader_text = true; continue; }
+        if (strstr(s, "[scene_menus]")) { in_scene_menu = true; continue; }
         if (s[0] == '[') { in_shader = false; in_post_effect = false; in_scene_post_effect = false; in_image = false; in_music = false; in_mesh = false; in_text = false; in_scroll_text = false; in_animated_sprite = false; in_pixel = false; in_pixel_emitter = false; continue; }
         if (s[0] == '#' || s[0] == '\r' || s[0] == '\n' || s[0] == '\0') continue;
 
-        if (in_music) features.xm = true;
+        int environment_flag = 0;
+        if (sscanf_s(s, "environment_enabled=%d", &environment_flag) == 1) {
+            environment_enabled = environment_flag != 0;
+            continue;
+        }
+        if (strncmp(s, "environment_asset_key=", 22) == 0) {
+            strncpy_s(environment_key, sizeof(environment_key), s + 22, _TRUNCATE);
+            environment_key[strcspn(environment_key, "\r\n")] = '\0';
+            continue;
+        }
+        if (strncmp(s, "environment_asset_path=", 23) == 0) {
+            strncpy_s(environment_path, sizeof(environment_path), s + 23, _TRUNCATE);
+            environment_path[strcspn(environment_path, "\r\n")] = '\0';
+            continue;
+        }
+
+        if (in_shader_pipeline_cue) {
+            int shader_cue = -1, pipeline = -1;
+            if (sscanf_s(s, "%d|%d", &shader_cue, &pipeline) == 2 && shader_cue >= 0 &&
+                pipeline >= 0 && pipeline < kMaxPackedShaderPipelines) {
+                used_shader_pipelines[pipeline] = true;
+            }
+            continue;
+        }
+
+        if (in_music) {
+            char music_key[128] = {}, music_path[512] = {};
+            if (ParseAssetLine(s, music_key, music_path)) {
+                const char* name = music_path[0] ? music_path : music_key;
+                size_t length = strlen(name);
+                const char* extension = length >= 4 ? name + length - 4 : name;
+                if (_stricmp(extension, ".wav") == 0 || _stricmp(extension, ".mp3") == 0 ||
+                    (length >= 5 && _stricmp(name + length - 5, ".wave") == 0))
+                    features.audio_file = true;
+                else
+                    features.xm = true;
+            }
+        }
         if (in_pixel) features.pixel = true;
+        if (in_image) features.image = true;
+        if (in_text) features.text = true;
         if (in_mesh) {
             features.mesh = true;
             if (ParseMeshType(s) == 4) features.gltf = true;
@@ -613,9 +852,22 @@ PackResult PackAssets(const char* cues_path,
         }
         if (in_animated_sprite) features.animated_sprite = true;
         if (in_scroll_text) features.scroll_text = true;
+        if (in_shader_text) features.shader_text = true;
+        if (in_scene_menu) features.text = true;
+        if (in_image || in_text || in_scroll_text || in_animated_sprite ||
+            in_scene_menu || (in_pixel_emitter && ParsePixelEmitterVisualSource(s) == 0))
+            features.image_decoder = true;
         if (in_shader) {
             int shader_id = atoi(s);
             if (shader_id >= 0 && shader_id < 64) shader_ids[shader_id] = true;
+            for (int map_index = 0; map_index < 4 && ref_count < kMaxAssets; ++map_index) {
+                if (ParseShaderCueTextureAsset(s, shader_cue_index, map_index,
+                                               refs[ref_count].key, refs[ref_count].path)) {
+                    features.image_decoder = true;
+                    ++ref_count;
+                }
+            }
+            ++shader_cue_index;
         }
         if (in_post_effect) {
             int effect_type = atoi(s);
@@ -629,8 +881,31 @@ PackResult PackAssets(const char* cues_path,
         if (in_pixel) CollectAssetEffectsAndShaderIds(s, 24, post_effect_ids, shader_ids);
 
         if ((in_image || in_music) && ref_count < kMaxAssets) {
-            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path))
+            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path)) {
+                char image_path[512] = {};
+                strncpy_s(image_path, refs[ref_count].path, _TRUNCATE);
                 ref_count++;
+                if (in_image && ref_count < kMaxAssets) {
+                    const char* reveal = strstr(s, "|reveal:");
+                    if (reveal) {
+                        const char* mask = reveal;
+                        for (int field = 0; field < 11 && mask; ++field) mask = strchr(mask + 1, ',');
+                        if (mask && mask[1] && mask[1] != '-' && mask[1] != '|') {
+                            ++mask;
+                            size_t length = strcspn(mask, "|\r\n");
+                            if (length >= sizeof(refs[ref_count].key)) length = sizeof(refs[ref_count].key) - 1;
+                            strncpy_s(refs[ref_count].key, mask, length);
+                            strncpy_s(refs[ref_count].path, image_path, _TRUNCATE);
+                            char* slash = strrchr(refs[ref_count].path, '/');
+                            char* backslash = strrchr(refs[ref_count].path, '\\');
+                            if (backslash && (!slash || backslash > slash)) slash = backslash;
+                            if (slash) strcpy_s(slash + 1, sizeof(refs[ref_count].path) - (size_t)(slash + 1 - refs[ref_count].path), refs[ref_count].key);
+                            else strncpy_s(refs[ref_count].path, refs[ref_count].key, _TRUNCATE);
+                            ref_count++;
+                        }
+                    }
+                }
+            }
         } else if (in_mesh && ref_count < kMaxAssets) {
             if (ParseMeshAssetLine(s, refs[ref_count].key, refs[ref_count].path))
                 ref_count++;
@@ -657,9 +932,14 @@ PackResult PackAssets(const char* cues_path,
             for (int i = 0; i < parsed_count && ref_count < kMaxAssets; ++i) {
                 refs[ref_count++] = parsed[i];
             }
+            if (parsed_count > 0) CollectRevealMaskAsset(s, parsed[0].path);
         } else if (in_pixel && ref_count < kMaxAssets) {
-            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path))
+            if (ParseAssetLine(s, refs[ref_count].key, refs[ref_count].path)) {
+                char pixel_path[512] = {};
+                strncpy_s(pixel_path, refs[ref_count].path, _TRUNCATE);
                 ref_count++;
+                CollectRevealMaskAsset(s, pixel_path);
+            }
         } else if (in_pixel_emitter && ref_count < kMaxAssets) {
             char key[128] = {}, path[512] = {};
             if (ParseAssetLine(s, key, path)) {
@@ -673,7 +953,22 @@ PackResult PackAssets(const char* cues_path,
                     ref_count++;
                 }
             }
+        } else if ((in_shader_pipeline_pass || in_shader_pipeline_channel) && ref_count < kMaxAssets) {
+            int pipeline = -1;
+            if (ParseShaderPipelineAssetLine(s, in_shader_pipeline_channel,
+                                             refs[ref_count].key, refs[ref_count].path,
+                                             &pipeline) &&
+                pipeline >= 0 && pipeline < kMaxPackedShaderPipelines &&
+                used_shader_pipelines[pipeline]) {
+                if (in_shader_pipeline_channel) features.image_decoder = true;
+                ref_count++;
+            }
         }
+    }
+    if (environment_enabled && environment_key[0] && environment_path[0] && ref_count < kMaxAssets) {
+        strncpy_s(refs[ref_count].key, environment_key, _TRUNCATE);
+        strncpy_s(refs[ref_count].path, environment_path, _TRUNCATE);
+        ++ref_count;
     }
     fclose(cues);
     result.total = ref_count;
@@ -720,7 +1015,7 @@ PackResult PackAssets(const char* cues_path,
                 }
             }
             fclose(hdr);
-            if (!WriteProjectFeatureCMake(output_header, features)) {
+            if (!WriteProjectFeatureCMake(output_header, features, xm_features)) {
                 snprintf(result.error, sizeof(result.error),
                          "Cannot write packed_features.cmake beside: %s", output_header);
                 return result;
@@ -875,6 +1170,13 @@ PackResult PackAssets(const char* cues_path,
         }
         loaded_count++;
 
+        if (loaded[loaded_count - 1].data_owner == loaded_count - 1 &&
+            IsTrackerModulePath(loaded[loaded_count - 1].rel_path) &&
+            !AnalyzePackedXm(loaded[loaded_count - 1].data,
+                             loaded[loaded_count - 1].size, &xm_features)) {
+            xm_features.valid = false;
+        }
+
         if (loaded[loaded_count - 1].changed) result.packed++;
         else result.skipped++;
     }
@@ -951,7 +1253,7 @@ PackResult PackAssets(const char* cues_path,
     fprintf(hdr, "static const int kPackedAssetCount = %d;\n", loaded_count);
     fclose(hdr);
 
-    if (!WriteProjectFeatureCMake(output_header, features)) {
+    if (!WriteProjectFeatureCMake(output_header, features, xm_features)) {
         snprintf(result.error, sizeof(result.error),
                  "Cannot write packed_features.cmake beside: %s", output_header);
         for (int i = 0; i < loaded_count; ++i)

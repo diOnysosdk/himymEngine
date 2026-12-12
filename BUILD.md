@@ -31,6 +31,34 @@ Use `GENERAL` for editor and normal demo releases. Use `INTRO` only for a
 measured size-limited runtime; it disables stack protection, RTTI, and C++
 exception unwinding and therefore requires the complete packed validation run.
 
+### Optional high-detail 3D pipeline
+
+The default `COMPACT` pipeline keeps 8-bit render targets and 1024x1024 shadow
+maps for size-sensitive intros. Normal x64 builds can opt into half-float HDR
+scene, post-process, layer, and history targets plus 4096x4096 shadow maps:
+
+```powershell
+cmake -S . -B build-high -DHIMYM_3D_PIPELINE=HIGH_DETAIL
+cmake --build build-high --config Release --target editor_app minimal_intro minimal_intro_packed
+```
+
+This makes the existing HDR, ACES tone-mapping, and bloom effects operate on
+unclipped lighting values. Pipeline selection is compile-time and project-wide;
+it does not alter cue files or packed manifests. Crinkler competition builds
+remain `COMPACT` and configuration rejects `HIGH_DETAIL` in a Crinkler tree.
+The high-detail mesh shader also replaces the compact constant ambient term
+with roughness-aware hemispherical diffuse/specular environment lighting and
+uses 5x5 PCF filtering with the larger shadow map. Project settings may enable
+a Radiance RGBE (`.hdr`) equirectangular environment with an asset key/path,
+intensity, and rotation. File playback decodes the path while packed playback
+decodes the same asset from embedded memory; either path falls back to the
+procedural environment if loading fails. Compact and Crinkler rendering do not
+sample the authored environment. High-detail upload generates a floating-point
+mip chain: rough materials sample blurrier levels, glossy materials sample the
+sharp environment, and an analytic split-sum BRDF approximation shapes the
+specular response. When enabled, the same rotated environment can be drawn as
+the scene background using its independently authored exposure.
+
 ### Debug Build
 ```powershell
 cmake --build build --config Debug
@@ -83,14 +111,28 @@ to compile out optional runtime paths that the project cannot reach. The
 header also contains only the fullscreen and enabled asset-shader GLSL presets
 referenced by the project (plus preset 0 as the empty-project fallback). The
 file-based `minimal_intro` and editor retain the universal preset registry.
+Project-owned Shadertoy pipelines are packed separately: only enabled pass
+sources and referenced texture channels are embedded. Their paths are resolved
+from the saved project workspace, and editor unused-asset cleanup treats those
+GLSL and texture files as live project assets.
 Animated-sprite and scrolling-text parsing/rendering are likewise removed from
 packed projects that contain no cues of those families.
+Scene wipes and interactive-menu rows are code-only authored data embedded in
+the packed cues. They add no target dependency. A sprite-mode menu item refers
+to a scene-local animated-sprite cue, so its frame assets and
+`HIMYM_USE_ANIMATED_SPRITE` selection come from that cue in the normal way.
 The packed post-effect fragment shader contains only enabled effect branches
 referenced globally, by a scene-layer stack, or by an image/sprite/pixel cue.
 
 The packer also writes `packed_features.cmake` beside the generated header.
+For a project with one XM/MOD/S3M music asset, this manifest includes libxm's
+analyzed effect and feature masks. They specialize only the isolated Crinkler
+build; editor preview and the supported x64 build keep universal XM support.
 The editor reconfigures the existing build after packing so the packed target
-does not depend on unused XM, pixel, particle, mesh, or glTF libraries. When
+does not depend on unused XM, WAV/MP3, pixel, particle, mesh, or glTF libraries. WAV and
+MP3 music assets are embedded byte-for-byte like other project assets, and
+`rev_audio_file` plus the Windows Media Foundation imports are linked only when
+one of those formats is referenced. When
 using `pack_cli` directly, run `cmake -S . -B build` once after packing and
 before building `minimal_intro_packed`.
 
@@ -121,6 +163,98 @@ retained `rectruitro` fixture in both profiles, compress independent copies with
 UPX 5.1.1 `--best --lzma`, validate them with `upx -t`, and write a comparison
 report. Classic kkrunchy cannot pack the project's x64/PE32+ executable; it is
 an x86/PE32 tool and fails in its PE parser.
+
+## Optional competition-size build with Crinkler
+
+Crinkler is an optional replacement linker for a separate 32-bit competition
+artifact. It never replaces `minimal_intro_packed.exe`, which remains the
+supported Windows 11 x64 output. Install the current Crinkler release and the
+Visual Studio Win32 C++ tools, then set its path for the editor:
+
+```powershell
+$env:CRINKLER_EXE = "C:\tools\crinkler\crinkler.exe"
+```
+
+After saving a project, choose **Build > Competition Size Build (Crinkler)**,
+then select the **64 KiB**, **128 KiB**, or **Custom Limit** budget. Choose the
+compression mode from the same submenu; `FAST` is intended for iteration and
+`SLOW` or `VERYSLOW` for final output. The build fails if the resulting x86
+executable exceeds the selected byte budget.
+The editor checks `CRINKLER_EXE`, `tools\crinkler\crinkler.exe`, and `PATH`; if
+none resolves, it opens a file picker for `crinkler.exe`. The command exports
+and packs the project, builds and copies the normal x64 runtime first, and then
+configures an isolated `build\crinkler-win32` tree.
+The project-local `bin\Release` directory receives:
+
+- `minimal_intro_packed.exe`, the normal supported x64 artifact;
+- `minimal_intro_competition.exe`, the optional Crinkler x86 artifact; and
+- `crinkler_report.html`, when Crinkler produces its size report.
+
+The equivalent command-line workflow is:
+
+```powershell
+.\tools\build_crinkler_competition.ps1 `
+  -CrinklerPath C:\tools\crinkler\crinkler.exe `
+  -SizeLimitKB 128 `
+  -CompetitionMode SLOW `
+  -OutputDirectory C:\path\to\project\bin\Release
+```
+
+The wrapper defaults to Crinkler's `SLOW` competition mode. Pass
+`-CompetitionMode FAST` for iteration. `-SizeLimitKB` enables the final budget
+check; omitting it preserves compatibility with older command-line workflows
+and performs no category-size check. Exceeding the selected final-size budget
+emits a warning but still preserves and copies the completed executable and
+report. On a fresh build tree the wrapper bootstraps a reuse file and, when
+required, distributes code, data, and text sections across eight parts so no Crinkler part
+exceeds its 64 KiB uncompressed limit.
+
+The selected 64 KiB, 128 KiB, or custom value is a final-executable budget,
+not a hard build limit; it does not change Crinkler's separate 64 KiB ceiling
+for each initialized reuse part. If `minimal_intro_competition.exe` is still
+running, the wrapper stops before linking with an explicit instruction to close
+the intro (or a stale `crinkler.exe`) instead of emitting a long linker error
+cascade.
+
+Crinkler 3.0b itself reports final files above 128 KiB as unsupported and exits
+with an error after writing the output. The wrapper preserves and copies that
+freshly written artifact with a warning, but it may not be runnable; the normal
+x64 `minimal_intro_packed.exe` remains the supported fallback for such projects.
+
+Crinkler builds require CMake 3.29 or newer, the Visual Studio 2022 Win32
+compiler components, and an SSE4.2-capable competition machine. They use the
+`INTRO` profile without `/GL` or `/LTCG`, because Crinkler consumes ordinary
+COFF objects. The x86 competition target uses the dynamic MSVC runtime and
+Crinkler's `/TINYIMPORT` mode to keep the CRT outside the compressed payload and
+handle its forwarded RVA imports without entering an API-set cycle. Tiny import
+is less resilient to future Windows DLL export changes, so always preserve and
+smoke-test the normal x64 artifact and the competition executable on the target
+machine.
+The Crinkler target maps the SDK's forwarded `ole32` COM imports to their
+physical Windows implementation in `combase.dll`; this avoids API-set DLL
+resolution failures while retaining normal x64 linkage for the primary build.
+XM-enabled competition builds compile libxm as ordinary COFF instead of LTCG
+and link WinMM explicitly because Crinkler does not consume embedded
+`/DEFAULTLIB` directives. The reuse layout is regenerated whenever the packed
+assets or feature manifest changes, including when switching projects.
+The mesh library also avoids `std::call_once` in the single-threaded Crinkler
+configuration because the associated Win32 InitOnce API forwarding can create
+an import cycle; supported x64 builds retain the thread-safe loader.
+
+All functions loaded with `wglGetProcAddress` must use pointer types declared
+with `APIENTRY`. Windows x64 has one calling convention and can hide this bug;
+the x86 competition runtime uses `__stdcall`, so an unannotated pointer can
+corrupt the stack after repeated framebuffer, uniform, VAO, or buffer calls.
+Typical symptoms are a Shadertoy pipeline flickering briefly and then rendering
+black even though `minimal_intro_packed.exe` works. A successful x86 link does
+not validate this ABI contract; visually smoke-test the competition executable.
+
+Crinkler's 64 KiB rule applies to every uncompressed initialized part, not only
+code. The wrapper can redistribute separate code, data, and text sections
+across eight parts automatically, but a
+single very large embedded image, XM, glTF/GLB, font atlas, or shader-source
+section may still require packer-side chunking. Keep the normal x64 artifact as
+the release fallback and test representative production assets.
 
 The compiler can then place the received files in the matching workspace,
 copy both generated manifests into that workspace's `build` directory if needed,
@@ -181,9 +315,8 @@ After release build:
 # Check executable size
 ls build\bin\Release\*.exe | Select-Object Name, Length
 
-# For compressed size (requires kkrunchy or Crinkler)
-# kkrunchy minimal_intro.exe --out minimal_intro_packed.exe
-# ls minimal_intro_packed.exe
+# For the optional 32-bit Crinkler competition artifact, use the dedicated
+# workflow above. Crinkler is a linker, not a post-link x64 compressor.
 ```
 
 Target: <100 KB uncompressed, <30 KB compressed

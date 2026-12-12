@@ -11,12 +11,16 @@ namespace editor {
 
 // Types shared with the runtime (single source of truth in rev_runtime)
 using rev::runtime::ColorRGB;
+using rev::runtime::ShaderCue;
+using rev::runtime::NoiseSettings;
+using rev::runtime::NoiseTextureSettings;
 using rev::runtime::ImageCue;
 using rev::runtime::AnimatedSpriteCue;
 using rev::runtime::PixelCue;
 using rev::runtime::PixelEmitterCue;
 using rev::runtime::TextCue;
 using rev::runtime::ScrollTextCue;
+using rev::runtime::ShaderTextCue;
 using rev::runtime::TextAnimationConfig;
 using rev::runtime::TextRevealConfig;
 using rev::runtime::TextExitConfig;
@@ -26,6 +30,7 @@ using rev::runtime::TextAnimationUnitCharacter;
 using rev::runtime::TextStaggerOrderForward;
 using rev::runtime::TextEasingLinear;
 using rev::runtime::MusicCue;
+using rev::runtime::SceneMenu;
 using rev::runtime::AudioEffects;
 using rev::runtime::MeshCue;
 using rev::runtime::LayerPostEffect;
@@ -45,6 +50,7 @@ enum CueType {
     CueTypePixel = 7,
     CueTypePixelEmitter = 8,
     CueTypePostEffect = 9,
+    CueTypeShaderText = 10,
 };
 
 enum PostEffectType {
@@ -102,98 +108,16 @@ struct PostEffect {
 struct EditorContext;
 struct ProjectData;
 struct SceneBlock;
-struct ShaderCue;
-
-struct NoiseSettings {
-    int enabled;
-    int type;
-    float scale;
-    float strength;
-    float octaves;
-    float lacunarity;
-    float gain;
-    float warp;
-    float speed_x;
-    float speed_y;
-    float seed;
-    float contrast;
-};
-
-struct NoiseTextureSettings {
-    char paths[4][512];
-};
-
-// Shader cue data (per shader instance)
-struct ShaderCue {
-    int shader_scene_id;           // Shader preset ID
-    char shader_name[64];          // Friendly name
-    
-    // Palette colors
-    ColorRGB palette_low;
-    ColorRGB palette_mid;
-    ColorRGB palette_high;
-    
-    // Parameters
-    float speed;
-    float intensity;
-    float warp;
-    float exposure_base;
-    float exposure_ramp;
-    float fade_base;
-    float fade_ramp;
-
-    // Virtual 3D coordinates used by procedural shader presets.
-    float position_x;
-    float position_y;
-    float position_z;
-    float rotation_x;
-    float rotation_y;
-    float rotation_z;
-    float motion_x;
-    float motion_y;
-    float motion_z;
-
-    NoiseSettings noise;
-    NoiseTextureSettings noise_textures;
-    
-    // Timing (scene-relative seconds)
-    float cue_start;
-    float cue_end;              // -1.0 = implicit scene end
-    float fade_in;
-    float fade_out;
-    
-    // Layer controls
-    int layer_role;             // 0=background, 1=overlay
-    float opacity;
-    int blend_mode;             // 0=alpha, 1=additive, 2=multiply, 3=screen, 4=dst-src, 5=src-dst
-    int layer_order;            // Draw order (lower first)
-    
-    // Curve assignments (-1 = no curve)
-    int curve_speed;
-    int curve_intensity;
-    int curve_warp;
-    int curve_exposure;
-    int curve_fade;
-    int curve_palette_low_r;
-    int curve_palette_low_g;
-    int curve_palette_low_b;
-    int curve_palette_mid_r;
-    int curve_palette_mid_g;
-    int curve_palette_mid_b;
-    int curve_palette_high_r;
-    int curve_palette_high_g;
-    int curve_palette_high_b;
-    int curve_opacity;
-    int curve_exposure_ramp;
-    int curve_fade_ramp;
-};
-
 // (ImageCue, TextCue, MusicCue come from rev_runtime — see using declarations above)
 
 // Scene block (timeline segment)
 struct SceneBlock {
     char name[64];              // Scene name (e.g., "Opening")
     float duration;             // Scene length in seconds
+    int wipe_type;              // SceneWipeType applied on entry
+    float wipe_duration;
+    float wipe_color[3];
+    SceneMenu menu;
     
     // Cue arrays
     ShaderCue* shader_cues;
@@ -223,6 +147,10 @@ struct SceneBlock {
     ScrollTextCue* scroll_text_cues;
     int scroll_text_cue_count;
     int scroll_text_cue_capacity;
+
+    ShaderTextCue* shader_text_cues;
+    int shader_text_cue_count;
+    int shader_text_cue_capacity;
     
     MusicCue* music_cues;
     int music_cue_count;
@@ -238,6 +166,7 @@ struct SceneBlock {
 
         LayerPostEffect scene_layer_post_effects[rev::runtime::kMaxLayerPostEffects];
         int scene_layer_post_effect_count;
+        rev::runtime::AssetFxConfig scene_asset_fx;
 };
 
 // Project data structure
@@ -251,6 +180,11 @@ struct ProjectData {
     rev::curve::Curve* curves;
     int curve_count;
     char curve_names[rev::runtime::kMaxCurves][128];
+
+    // Project-level Shadertoy pipelines. Shader cues will reference these by
+    // stable array index once authored persistence is enabled.
+    rev::runtime::ShaderPipeline shader_pipelines[rev::runtime::kMaxShaderPipelines];
+    int shader_pipeline_count;
 
     // Project-level music-synchronised trigger tracks.
     TriggerTrack trigger_tracks[kMaxTriggerTracks];
@@ -268,7 +202,11 @@ struct ProjectData {
     bool  loop_music;           // true = loop active XM cue playback
     bool  music_persist_across_scenes; // true = keep current track across scene cuts unless a different cue track becomes active
     bool  runtime_fullscreen;   // true = launch compiled intro fullscreen
+    int   rendering_precision;  // 0 = LDR RGBA8, 1 = HDR RGBA16F
+    int   final_tone_mapping;   // 0 = none, 1 = Reinhard, 2 = ACES
+    int   runtime_window_divisor; // windowed output: 1, 2, 4, or 8 relative to 1920x1080
     char  runtime_title[128];   // title shown by the compiled runtime window
+    rev::runtime::EnvironmentSettings environment;
     AudioEffects audio_effects;
 };
 
@@ -321,15 +259,22 @@ struct EditorContext {
     unsigned int post_history_texture;
     unsigned int layer_fbo;
     unsigned int layer_texture;
+    unsigned int layer_depth;
+    unsigned int presentation_fbo;
+    unsigned int presentation_texture;
     bool post_frame_rendered;
     unsigned int preview_vao;        // Dummy VAO required by OpenGL 3.3 core for gl_VertexID draws
     int preview_width;
     int preview_height;
     bool preview_initialized;
+    int shader_palette_picker_target; // 0 = inactive, 1 = low, 2 = mid, 3 = high
+    bool shader_palette_picker_apply_pending;
     void* preview_shader;            // rev::shader::Program* for fullscreen shader
     void* sprite_shader;             // rev::shader::Program* for sprite rendering
+    void* shader_text_shader;        // texture-free 5x7 text rendering
     void* mesh_shader;               // rev::shader::Program* for 3D mesh rendering
     void* post_shader;               // rev::shader::Program* for post-production effects
+    void* presentation_shader;       // final identity/Reinhard/ACES presentation
     int preview_current_shader_id;   // Currently compiled shader preset ID (-1 = none)
     rev::runtime::TextGlyphAtlas preview_text_atlas;
     char preview_text_atlas_font[64];
@@ -379,6 +324,10 @@ struct EditorContext {
     ScrollTextCue editing_scroll_text;
     bool scroll_text_modal_open;
     bool scroll_text_modal_request_open;
+
+    ShaderTextCue editing_shader_text;
+    bool shader_text_modal_open;
+    bool shader_text_modal_request_open;
     
     // Installed Windows fonts (for font picker)
     char** installed_fonts;
@@ -455,6 +404,7 @@ void RenderPixelModal(EditorContext* editor);
 void RenderPixelEmitterModal(EditorContext* editor);
 void RenderTextModal (EditorContext* editor);
 void RenderScrollTextModal(EditorContext* editor);
+void RenderShaderTextModal(EditorContext* editor);
 void RenderMeshModal (EditorContext* editor);
 void RenderProperties(EditorContext* editor);
 void RenderAssetBrowser(EditorContext* editor);
@@ -463,6 +413,7 @@ void RenderPreviewPanel(EditorContext* editor);
 // Preview viewport
 void InitializePreview(EditorContext* editor, int width, int height);
 void CleanupPreview(EditorContext* editor);
+void InvalidatePreviewShaderPipeline(int pipeline_index);
 void ResizePreview(EditorContext* editor, int width, int height);
 void RenderPreviewFrame(EditorContext* editor);
 void UpdatePlayback(EditorContext* editor, float delta_time);
@@ -483,6 +434,7 @@ int AddPixelCue(SceneBlock* scene, const PixelCue& cue);
 int AddPixelEmitterCue(SceneBlock* scene, const PixelEmitterCue& cue);
 int AddTextCue  (SceneBlock* scene, const TextCue&   cue);
 int AddScrollTextCue(SceneBlock* scene, const ScrollTextCue& cue);
+int AddShaderTextCue(SceneBlock* scene, const ShaderTextCue& cue);
 int AddMusicCue (SceneBlock* scene, const MusicCue&  cue);
 int AddMeshCue  (SceneBlock* scene, const MeshCue&   cue);
 int AddPostEffect(SceneBlock* scene, const PostEffect& effect);
@@ -495,6 +447,7 @@ void DeletePixelCue(SceneBlock* scene, int cue_index);
 void DeletePixelEmitterCue(SceneBlock* scene, int cue_index);
 void DeleteTextCue  (SceneBlock* scene, int cue_index);
 void DeleteScrollTextCue(SceneBlock* scene, int cue_index);
+void DeleteShaderTextCue(SceneBlock* scene, int cue_index);
 void DeleteMusicCue (SceneBlock* scene, int cue_index);
 void DeleteMeshCue  (SceneBlock* scene, int cue_index);
 
@@ -511,6 +464,9 @@ bool BuildAndRun(EditorContext* editor);
 bool PackProject(EditorContext* editor);
 // Pack assets into the exe (checksum-based, only re-packs changed files), then build and run.
 bool PackBuildAndRun(EditorContext* editor);
+// Preserve the normal packed x64 executable, then optionally produce a
+// separate Win32 Crinkler competition-size artifact under an explicit budget.
+bool BuildCompetitionSize(EditorContext* editor, int size_limit_kb, const char* competition_mode);
 // Build the packed runtime and copy it as a Windows screen saver (.scr).
 bool BuildScreenSaver(EditorContext* editor);
 

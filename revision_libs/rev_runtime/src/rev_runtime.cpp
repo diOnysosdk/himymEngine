@@ -17,6 +17,423 @@
 namespace rev {
 namespace runtime {
 
+void InitializeEnvironmentSettings(EnvironmentSettings* settings) {
+    if (!settings) return;
+    memset(settings, 0, sizeof(*settings));
+    settings->intensity = 1.0f;
+    settings->background_visible = 1;
+    settings->background_exposure = 1.0f;
+}
+
+void FreeHdrImage(HdrImage* image) {
+    if (!image) return;
+    delete[] image->pixels;
+    image->pixels = nullptr;
+    image->width = image->height = 0;
+}
+
+bool DecodeRadianceHdr(const unsigned char* data, size_t size, HdrImage* image) {
+    if (!data || !image || size < 16) return false;
+    FreeHdrImage(image);
+    size_t cursor = 0;
+    auto read_line = [&](char* out, size_t capacity) {
+        if (!out || capacity == 0 || cursor >= size) return false;
+        size_t count = 0;
+        while (cursor < size && data[cursor] != '\n') {
+            if (data[cursor] != '\r' && count + 1 < capacity) out[count++] = (char)data[cursor];
+            ++cursor;
+        }
+        if (cursor < size && data[cursor] == '\n') ++cursor;
+        out[count] = '\0';
+        return true;
+    };
+    char line[256] = {};
+    if (!read_line(line, sizeof(line)) || strncmp(line, "#?RADIANCE", 10) != 0) return false;
+    bool format_ok = false;
+    while (read_line(line, sizeof(line)) && line[0]) {
+        if (strcmp(line, "FORMAT=32-bit_rle_rgbe") == 0) format_ok = true;
+    }
+    int width = 0, height = 0;
+    if (!format_ok || !read_line(line, sizeof(line)) ||
+        sscanf_s(line, "-Y %d +X %d", &height, &width) != 2 || width <= 0 || height <= 0 || width > 32767)
+        return false;
+    float* pixels = new (std::nothrow) float[(size_t)width * height * 3];
+    unsigned char* scanline = new (std::nothrow) unsigned char[(size_t)width * 4];
+    if (!pixels || !scanline) { delete[] pixels; delete[] scanline; return false; }
+    bool ok = true;
+    for (int y = 0; y < height && ok; ++y) {
+        if (cursor + 4 > size || data[cursor] != 2 || data[cursor + 1] != 2 ||
+            (((int)data[cursor + 2] << 8) | data[cursor + 3]) != width) { ok = false; break; }
+        cursor += 4;
+        for (int channel = 0; channel < 4 && ok; ++channel) {
+            int x = 0;
+            while (x < width) {
+                if (cursor >= size) { ok = false; break; }
+                unsigned char code = data[cursor++];
+                if (code > 128) {
+                    int count = code - 128;
+                    if (count == 0 || x + count > width || cursor >= size) { ok = false; break; }
+                    unsigned char value = data[cursor++];
+                    while (count--) scanline[(size_t)channel * width + x++] = value;
+                } else {
+                    int count = code;
+                    if (count == 0 || x + count > width || cursor + count > size) { ok = false; break; }
+                    while (count--) scanline[(size_t)channel * width + x++] = data[cursor++];
+                }
+            }
+        }
+        for (int x = 0; x < width && ok; ++x) {
+            unsigned char exponent = scanline[(size_t)3 * width + x];
+            float scale = exponent ? ldexpf(1.0f, (int)exponent - (128 + 8)) : 0.0f;
+            size_t destination = ((size_t)y * width + x) * 3;
+            pixels[destination] = scanline[x] * scale;
+            pixels[destination + 1] = scanline[(size_t)width + x] * scale;
+            pixels[destination + 2] = scanline[(size_t)2 * width + x] * scale;
+        }
+    }
+    delete[] scanline;
+    if (!ok) { delete[] pixels; return false; }
+    image->pixels = pixels; image->width = width; image->height = height;
+    return true;
+}
+
+bool LoadRadianceHdr(const char* path, HdrImage* image) {
+    if (!path || !image) return false;
+    FILE* file = nullptr;
+    fopen_s(&file, path, "rb");
+    if (!file) return false;
+    fseek(file, 0, SEEK_END); long length = ftell(file); fseek(file, 0, SEEK_SET);
+    if (length <= 0) { fclose(file); return false; }
+    unsigned char* bytes = new (std::nothrow) unsigned char[(size_t)length];
+    bool ok = bytes && fread(bytes, 1, (size_t)length, file) == (size_t)length;
+    fclose(file);
+    if (ok) ok = DecodeRadianceHdr(bytes, (size_t)length, image);
+    delete[] bytes;
+    return ok;
+}
+
+void InitializeTextColorAnimation(TextColorAnimation* animation) {
+    if (!animation) return;
+    memset(animation, 0, sizeof(*animation));
+    animation->color_b = {1.0f, 1.0f, 1.0f};
+    animation->waveform = TextColorWaveSine;
+    animation->speed = 1.0f;
+    animation->spatial_cycles = 1.0f;
+    animation->amount = 1.0f;
+    animation->playback_mode = TextColorLoop;
+    animation->stop_count = 2;
+    animation->stop_positions[0] = 0.0f;
+    animation->stop_positions[1] = 1.0f;
+    animation->stop_colors[0] = {1.0f, 1.0f, 1.0f};
+    animation->stop_colors[1] = {1.0f, 1.0f, 1.0f};
+}
+
+static float TextColorFraction(float value) {
+    value -= floorf(value);
+    return value < 0.0f ? value + 1.0f : value;
+}
+
+float EvaluateTextColorAnimation(const TextColorAnimation* animation, float local_time,
+                                 float spatial_position) {
+    if (!animation || !animation->enabled) return 0.0f;
+    float time_phase = local_time * animation->speed;
+    if (animation->time_direction == TextColorReverse) time_phase = -time_phase;
+    if (animation->playback_mode == TextColorClamp) {
+        if (time_phase < 0.0f) time_phase = 0.0f;
+        if (time_phase > 1.0f) time_phase = 1.0f;
+    } else if (animation->playback_mode == TextColorPingPong) {
+        float cycle = TextColorFraction(time_phase * 0.5f) * 2.0f;
+        time_phase = cycle <= 1.0f ? cycle : 2.0f - cycle;
+    } else {
+        time_phase = TextColorFraction(time_phase);
+    }
+    float spatial_phase = spatial_position * animation->spatial_cycles;
+    if (animation->spatial_direction == 1 || animation->spatial_direction == 3)
+        spatial_phase = -spatial_phase;
+    float phase = time_phase + spatial_phase + animation->phase;
+    if (animation->playback_mode == TextColorClamp) {
+        if (phase < 0.0f) phase = 0.0f;
+        if (phase > 1.0f) phase = 1.0f;
+    } else {
+        phase = TextColorFraction(phase);
+    }
+    float value = phase;
+    switch (animation->waveform) {
+        case TextColorWaveSine: value = 0.5f + 0.5f * sinf(phase * 6.28318530718f); break;
+        case TextColorWaveCosine: value = 0.5f + 0.5f * cosf(phase * 6.28318530718f); break;
+        case TextColorWaveTriangle: value = 1.0f - fabsf(phase * 2.0f - 1.0f); break;
+        case TextColorWaveSaw: value = phase; break;
+        default: value = phase; break;
+    }
+    return value;
+}
+
+ColorRGB EvaluateTextAnimatedColor(const TextColorAnimation* animation,
+                                   const ColorRGB& color_a, float local_time,
+                                   float spatial_position) {
+    if (!animation || !animation->enabled) return color_a;
+    const float mix = EvaluateTextColorAnimation(animation, local_time, spatial_position);
+    ColorRGB gradient = {
+        color_a.r + (animation->color_b.r - color_a.r) * mix,
+        color_a.g + (animation->color_b.g - color_a.g) * mix,
+        color_a.b + (animation->color_b.b - color_a.b) * mix
+    };
+    int stop_count = animation->stop_count;
+    if (stop_count > kMaxTextColorStops) stop_count = kMaxTextColorStops;
+    if (stop_count >= 2) {
+        gradient = animation->stop_colors[stop_count - 1];
+        if (mix <= animation->stop_positions[0]) gradient = animation->stop_colors[0];
+        else {
+            for (int i = 0; i + 1 < stop_count; ++i) {
+                const float a = animation->stop_positions[i];
+                const float b = animation->stop_positions[i + 1];
+                if (mix <= b) {
+                    float t = b > a ? (mix - a) / (b - a) : 0.0f;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    gradient.r = animation->stop_colors[i].r + (animation->stop_colors[i + 1].r - animation->stop_colors[i].r) * t;
+                    gradient.g = animation->stop_colors[i].g + (animation->stop_colors[i + 1].g - animation->stop_colors[i].g) * t;
+                    gradient.b = animation->stop_colors[i].b + (animation->stop_colors[i + 1].b - animation->stop_colors[i].b) * t;
+                    break;
+                }
+            }
+        }
+    }
+    ColorRGB result = {};
+    const float amount = animation->amount < 0.0f ? 0.0f : (animation->amount > 1.0f ? 1.0f : animation->amount);
+    result.r = color_a.r + (gradient.r - color_a.r) * amount;
+    result.g = color_a.g + (gradient.g - color_a.g) * amount;
+    result.b = color_a.b + (gradient.b - color_a.b) * amount;
+    return result;
+}
+
+void InitializeShaderTextCue(ShaderTextCue* cue) {
+    if (!cue) return;
+    memset(cue, 0, sizeof(*cue));
+    strcpy_s(cue->text, "SHADER TEXT");
+    cue->x = 0.5f;
+    cue->y = 0.5f;
+    cue->size = 56.0f;
+    cue->color = {1.0f, 0.85f, 0.35f};
+    cue->opacity = 1.0f;
+    cue->alignment = 1;
+    cue->speed = 42.0f;
+    cue->spacing = 1.0f;
+    cue->cue_end = 10.0f;
+    cue->fade_in = 0.15f;
+    cue->fade_out = 0.15f;
+    cue->curve_x = -1;
+    cue->curve_y = -1;
+    cue->curve_size = -1;
+    cue->curve_color_r = -1;
+    cue->curve_color_g = -1;
+    cue->curve_color_b = -1;
+    cue->curve_opacity = -1;
+    cue->curve_speed = -1;
+    cue->curve_spacing = -1;
+    InitializeTextColorAnimation(&cue->color_animation);
+    InitializeAssetFxConfig(&cue->asset_fx);
+}
+
+bool GetShaderTextGlyph(unsigned char c, unsigned int* a, unsigned int* b) {
+    unsigned int x = 0, y = 0;
+#define GLYPH(ch, lo, hi) case ch: x = lo##u; y = hi##u; break
+    switch (c) {
+    GLYPH('A',589284910,17); GLYPH('B',589252158,30); GLYPH('C',554189327,15); GLYPH('D',588826174,30);
+    GLYPH('E',554648095,31); GLYPH('F',554648095,16); GLYPH('G',589021711,15); GLYPH('H',589284913,17);
+    GLYPH('I',138547342,14); GLYPH('J',606144583,12); GLYPH('K',625758801,17); GLYPH('L',554189328,31);
+    GLYPH('M',588961649,17); GLYPH('N',588896049,17); GLYPH('O',588826158,14); GLYPH('P',554649150,16);
+    GLYPH('Q',626574894,13); GLYPH('R',625952318,17); GLYPH('S',35078671,30); GLYPH('T',138547359,4);
+    GLYPH('U',588826161,14); GLYPH('V',353945137,4); GLYPH('W',727369265,10); GLYPH('X',581052977,17);
+    GLYPH('Y',138553905,4); GLYPH('Z',545392703,31);
+    GLYPH('a',586201088,15); GLYPH('b',589093392,30); GLYPH('c',554187776,15); GLYPH('d',588887073,15);
+    GLYPH('e',569948160,15); GLYPH('f',277750054,8); GLYPH('g',49858016,14); GLYPH('h',589093392,17);
+    GLYPH('i',138555396,14); GLYPH('j',606148610,12); GLYPH('k',696928784,18); GLYPH('l',138547340,14);
+    GLYPH('m',727377920,21); GLYPH('n',589092864,17); GLYPH('o',588822528,14); GLYPH('p',568915968,16);
+    GLYPH('q',49855488,1); GLYPH('r',554489856,16); GLYPH('s',48774144,30); GLYPH('t',310669576,6);
+    GLYPH('u',655934464,13); GLYPH('v',353944576,4); GLYPH('w',727237632,10); GLYPH('x',340083712,17);
+    GLYPH('y',49857536,14); GLYPH('z',272727040,31);
+    GLYPH('0',597347886,14); GLYPH('1',138547588,14); GLYPH('2',272696878,31); GLYPH('3',35062846,30);
+    GLYPH('4',100214978,2); GLYPH('5',35602975,30); GLYPH('6',589251086,14); GLYPH('7',276957247,8);
+    GLYPH('8',588727854,14); GLYPH('9',35112494,14);
+    GLYPH(' ',0,0); GLYPH('.',201326592,6); GLYPH(',',207618048,4); GLYPH('!',4329604,4);
+    GLYPH('?',4261422,4); GLYPH(':',207624384,0); GLYPH(';',207624384,4); GLYPH('-',1015808,0);
+    GLYPH('_',0,31); GLYPH('+',139432064,0); GLYPH('/',17043521,0); GLYPH('\\',1118480,0);
+    GLYPH('"',10570,0); GLYPH('\'',4228,0); GLYPH('(',142876802,2); GLYPH(')',136382600,8);
+    GLYPH('[',277094670,14); GLYPH(']',69273678,14); GLYPH('=',1016800,0); GLYPH('*',720353952,0);
+    GLYPH('#',368409930,10); GLYPH('%',224662361,0); GLYPH('&',626283084,13); GLYPH('@',561700398,14);
+    default: x = 4261422u; y = 4u; break;
+    }
+#undef GLYPH
+    if (a) *a = x;
+    if (b) *b = y;
+    return c >= 32 && c <= 126;
+}
+
+const char* GetShaderTextVertexSource() {
+    return R"(#version 330 core
+out vec2 uv; uniform vec2 u_position; uniform vec2 u_size;
+void main(){float x=-1.0+float((gl_VertexID&1)<<1);float y=-1.0+float((gl_VertexID>>1)<<1);
+uv=vec2((x+1.0)*.5,(y+1.0)*.5);gl_Position=vec4(u_position+vec2(x,y)*u_size,.999,1.0);})";
+}
+
+const char* GetShaderTextFragmentSource() {
+    return R"(#version 330 core
+in vec2 uv;out vec4 fragColor;uniform float u_rows[7];uniform vec4 u_color;
+uniform vec3 u_text_color_samples[9];uniform int u_text_color_vertical;
+uniform int u_reveal_enabled,u_reveal_type,u_reveal_invert,u_reveal_rgb_channel;
+uniform float u_reveal_progress,u_reveal_angle,u_reveal_softness,u_reveal_scale,u_reveal_density,u_reveal_seed,u_reveal_frequency,u_reveal_edge_width,u_reveal_edge_intensity,u_reveal_color_tolerance;
+uniform vec2 u_reveal_origin;uniform vec4 u_reveal_edge_color;uniform vec3 u_reveal_target_color;
+float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7))+u_reveal_seed)*43758.5453);}
+float m(vec4 s){vec2 p=uv,d=p-u_reveal_origin;float a=u_reveal_angle*.0174532925,c=cos(a),q=sin(a);vec2 r=vec2(c*d.x-q*d.y,q*d.x+c*d.y)+.5;
+ if(u_reveal_type==1)return r.x;if(u_reveal_type==2||u_reveal_type==7)return fract(r.y*max(u_reveal_density,1.));
+ if(u_reveal_type==3||u_reveal_type==10)return h(floor(p*max(u_reveal_density,1.)));if(u_reveal_type==4)return dot(s.rgb,vec3(.2126,.7152,.0722));
+ if(u_reveal_type==5||u_reveal_type==12||u_reveal_type==18||u_reveal_type==20||u_reveal_type==21||u_reveal_type>=25)return h(floor(p*max(u_reveal_scale,1.)));
+ if(u_reveal_type==8)return clamp(length(d)*1.4142,0.,1.);if(u_reveal_type==9)return fract(atan(d.y,d.x)/6.2831853+1.);
+ if(u_reveal_type==11){vec2 z=floor(p*max(u_reveal_density,2.));return mod(z.x+z.y,2.);}if(u_reveal_type==13)return max(s.r,max(s.g,s.b));
+ if(u_reveal_type==14)return max(s.r,max(s.g,s.b))-min(s.r,min(s.g,s.b));if(u_reveal_type==15)return u_reveal_rgb_channel==0?s.r:(u_reveal_rgb_channel==1?s.g:s.b);
+ if(u_reveal_type==16)return clamp(length(s.rgb-u_reveal_target_color)/max(u_reveal_color_tolerance,.0001),0.,1.);if(u_reveal_type==17)return s.a;
+ if(u_reveal_type==22)return clamp(r.x+sin(r.y*max(u_reveal_frequency,1.)*6.283)*.15,0.,1.);if(u_reveal_type==23)return fract(length(d)*max(u_reveal_frequency,1.)+atan(d.y,d.x)/6.283);
+ if(u_reveal_type==24)return fract(length(d)*max(u_reveal_frequency,1.));return r.x;}
+void main(){ivec2 p=ivec2(floor(uv*vec2(5.0,7.0)));int row=clamp(6-p.y,0,6);
+float bit=mod(floor(u_rows[row]/exp2(float(4-p.x))),2.0);float z=clamp(1.-uv.y,0.,1.)*8.;int j=min(int(z),7);vec3 tc=u_text_color_vertical!=0?mix(u_text_color_samples[j],u_text_color_samples[j+1],z-float(j)):u_color.rgb;vec4 s=vec4(tc,u_color.a*bit);if(u_reveal_enabled==0){fragColor=s;return;}
+float v=m(s),p0=u_reveal_invert!=0?1.-u_reveal_progress:u_reveal_progress,w=max(u_reveal_softness,.0001),vis=smoothstep(v-w,v+w,p0),edge=(1.-smoothstep(0.,max(u_reveal_edge_width,.0001),abs(v-p0)))*vis;
+fragColor=vec4(mix(s.rgb,u_reveal_edge_color.rgb,clamp(edge*u_reveal_edge_color.a*u_reveal_edge_intensity,0.,1.)),s.a*vis);})";
+}
+
+void InitializeShaderPipeline(ShaderPipeline* pipeline) {
+    if (!pipeline) return;
+    memset(pipeline, 0, sizeof(*pipeline));
+    for (int pass_index = 0; pass_index < kMaxShaderPasses; ++pass_index) {
+        pipeline->passes[pass_index].kind = pass_index;
+        pipeline->passes[pass_index].resolution_scale = 1.0f;
+    }
+}
+
+static int ChannelBufferPass(int channel_kind) {
+    if (channel_kind >= ShaderChannelBufferA && channel_kind <= ShaderChannelBufferD)
+        return channel_kind - ShaderChannelBufferA + ShaderPassBufferA;
+    return -1;
+}
+
+int BuildShaderPassOrder(const ShaderPipeline* pipeline,
+                         int order[kMaxShaderPasses],
+                         char* error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!pipeline || !order) return -1;
+
+    int indegree[kMaxShaderPasses] = {};
+    bool edge[kMaxShaderPasses][kMaxShaderPasses] = {};
+    int enabled_count = 0;
+    for (int pass_index = 0; pass_index < kMaxShaderPasses; ++pass_index) {
+        const ShaderPass& pass = pipeline->passes[pass_index];
+        if (!pass.enabled) continue;
+        ++enabled_count;
+        if (!pass.source_path[0] || pass.resolution_scale <= 0.0f || pass.resolution_scale > 1.0f) {
+            if (error && error_size)
+                snprintf(error, error_size, "Pass %d needs source and resolution scale in (0, 1]", pass_index);
+            return -1;
+        }
+        for (int channel = 0; channel < kMaxShaderChannels; ++channel) {
+            const ShaderChannel& input = pass.channels[channel];
+            const int dependency = ChannelBufferPass(input.kind);
+            if (input.kind == ShaderChannelTexture && !input.asset_path[0]) {
+                if (error && error_size) snprintf(error, error_size, "Pass %d channel %d has no texture", pass_index, channel);
+                return -1;
+            }
+            if (dependency >= 0) {
+                if (!pipeline->passes[dependency].enabled) {
+                    if (error && error_size) snprintf(error, error_size, "Pass %d depends on disabled buffer %d", pass_index, dependency);
+                    return -1;
+                }
+                if (dependency == pass_index) {
+                    if (error && error_size) snprintf(error, error_size, "Pass %d must use self-feedback, not a direct self dependency", pass_index);
+                    return -1;
+                }
+                if (!edge[dependency][pass_index]) {
+                    edge[dependency][pass_index] = true;
+                    ++indegree[pass_index];
+                }
+            }
+        }
+    }
+
+    int written = 0;
+    bool emitted[kMaxShaderPasses] = {};
+    while (written < enabled_count) {
+        int next = -1;
+        for (int pass_index = ShaderPassBufferA; pass_index < kMaxShaderPasses; ++pass_index) {
+            if (pipeline->passes[pass_index].enabled && !emitted[pass_index] && indegree[pass_index] == 0) {
+                next = pass_index;
+                break;
+            }
+        }
+        if (next < 0 && pipeline->passes[ShaderPassImage].enabled &&
+            !emitted[ShaderPassImage] && indegree[ShaderPassImage] == 0)
+            next = ShaderPassImage;
+        if (next < 0) {
+            if (error && error_size) snprintf(error, error_size, "Shader pass dependency cycle");
+            return -1;
+        }
+        order[written++] = next;
+        emitted[next] = true;
+        for (int consumer = 0; consumer < kMaxShaderPasses; ++consumer)
+            if (edge[next][consumer]) --indegree[consumer];
+    }
+    return written;
+}
+
+void BuildShaderAudioTexture(const float* stereo_samples, int frame_count,
+                             unsigned char output[kShaderAudioTextureWidth * 2]) {
+    if (!output) return;
+    memset(output, 0, kShaderAudioTextureWidth * 2);
+    if (!stereo_samples || frame_count <= 0) return;
+
+    const int sample_frames = frame_count < kShaderAudioSampleFrames
+        ? frame_count : kShaderAudioSampleFrames;
+    float mono[kShaderAudioSampleFrames] = {};
+    for (int i = 0; i < sample_frames; ++i)
+        mono[i] = 0.5f * (stereo_samples[i * 2] + stereo_samples[i * 2 + 1]);
+
+    constexpr float kTwoPi = 6.2831853071795864769f;
+    float windowed[kShaderAudioSampleFrames] = {};
+    for (int i = 0; i < sample_frames; ++i) {
+        const float window = sample_frames > 1
+            ? 0.5f - 0.5f * cosf(kTwoPi * (float)i / (float)(sample_frames - 1)) : 1.0f;
+        windowed[i] = mono[i] * window;
+    }
+    for (int bin = 0; bin < kShaderAudioTextureWidth; ++bin) {
+        const float step = kTwoPi * (float)bin / (float)kShaderAudioSampleFrames;
+        const float rotation_cos = cosf(step);
+        const float rotation_sin = sinf(step);
+        float oscillator_cos = 1.0f;
+        float oscillator_sin = 0.0f;
+        float real = 0.0f;
+        float imaginary = 0.0f;
+        for (int i = 0; i < sample_frames; ++i) {
+            const float sample = windowed[i];
+            real += sample * oscillator_cos;
+            imaginary -= sample * oscillator_sin;
+            const float next_cos = oscillator_cos * rotation_cos - oscillator_sin * rotation_sin;
+            oscillator_sin = oscillator_sin * rotation_cos + oscillator_cos * rotation_sin;
+            oscillator_cos = next_cos;
+        }
+        float magnitude = sqrtf(real * real + imaginary * imaginary) * (2.0f / (float)sample_frames);
+        magnitude = sqrtf(magnitude * 4.0f);
+        if (magnitude > 1.0f) magnitude = 1.0f;
+        output[bin] = (unsigned char)(magnitude * 255.0f + 0.5f);
+    }
+
+    for (int x = 0; x < kShaderAudioTextureWidth; ++x) {
+        const int source_index = sample_frames > 1
+            ? (x * (sample_frames - 1)) / (kShaderAudioTextureWidth - 1) : 0;
+        float waveform = mono[source_index] * 0.5f + 0.5f;
+        if (waveform < 0.0f) waveform = 0.0f;
+        if (waveform > 1.0f) waveform = 1.0f;
+        output[kShaderAudioTextureWidth + x] = (unsigned char)(waveform * 255.0f + 0.5f);
+    }
+}
+
 void InitializeAudioEffects(AudioEffects* effects)
 {
     if (!effects) return;
@@ -615,13 +1032,31 @@ static bool UploadRgbaTexture(const unsigned char* pixels, int width, int height
     tex->height = height;
     glGenTextures(1, &tex->texture_id);
     glBindTexture(GL_TEXTURE_2D, tex->texture_id);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703); // GL_LINEAR_MIPMAP_LINEAR
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    typedef void (APIENTRY *GenerateMipmapProc)(GLenum target);
+    static GenerateMipmapProc generate_mipmap =
+        (GenerateMipmapProc)wglGetProcAddress("glGenerateMipmap");
+    if (generate_mipmap) generate_mipmap(GL_TEXTURE_2D);
+    else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     return true;
+}
+
+void SetImageTextureWrap(unsigned int texture_id, int wrap_s, int wrap_t)
+{
+    if (!texture_id) return;
+    const int repeat = 10497;
+    const int clamp = 33071;
+    const int mirror = 33648;
+    if (wrap_s != repeat && wrap_s != clamp && wrap_s != mirror) wrap_s = repeat;
+    if (wrap_t != repeat && wrap_t != clamp && wrap_t != mirror) wrap_t = repeat;
+    glBindTexture(GL_TEXTURE_2D, texture_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
 }
 
 static bool LoadWicImageTextureFromStream(IStream* stream, int frame_index,
@@ -984,6 +1419,11 @@ bool RenderTextToTexture(const char* text, const char* font_name, float size,
     return true;
 }
 
+static constexpr float kTextGlyphRasterScale = 2.0f;
+static constexpr int kTextGlyphAtlasWidth = 4096;
+static constexpr int kTextGlyphAtlasMaxHeight = 4096;
+static constexpr int kTextGlyphPadding = 8;
+
 bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atlas)
 {
     if (!font_name || !font_name[0] || !atlas || size <= 0.0f) return false;
@@ -993,7 +1433,7 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
     MultiByteToWideChar(CP_UTF8, 0, font_name, -1, wfont, (int)_countof(wfont));
     Gdiplus::Bitmap measure_bitmap(1, 1, PixelFormat32bppARGB);
     Gdiplus::Graphics measure_graphics(&measure_bitmap);
-    Gdiplus::Font font(wfont, (Gdiplus::REAL)size,
+    Gdiplus::Font font(wfont, (Gdiplus::REAL)(size * kTextGlyphRasterScale),
                        Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentNear);
@@ -1001,8 +1441,12 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
     format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     format.SetTrimming(Gdiplus::StringTrimmingNone);
 
-    const int padding = 4;
-    const int atlas_width = 2048;
+    const int padding = kTextGlyphPadding;
+    const int atlas_width = kTextGlyphAtlasWidth;
+    int glyph_x[128] = {};
+    int glyph_y[128] = {};
+    int glyph_pixel_width[128] = {};
+    int glyph_pixel_height[128] = {};
     int row_x = padding;
     int row_y = padding;
     int row_height = 0;
@@ -1023,18 +1467,18 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
             row_y += row_height;
             row_height = 0;
         }
-        if (row_y + glyph_height > 2048) return false;
+        if (row_y + glyph_height > kTextGlyphAtlasMaxHeight) return false;
 
         TextGlyph& glyph = atlas->glyphs[codepoint];
         glyph.codepoint = codepoint;
-        glyph.u0 = (float)row_x / 2048.0f;
-        glyph.v0 = (float)row_y / 2048.0f;
-        glyph.u1 = (float)(row_x + glyph_width) / 2048.0f;
-        glyph.v1 = (float)(row_y + glyph_height) / 2048.0f;
-        glyph.width = (float)glyph_width;
-        glyph.height = (float)glyph_height;
-        glyph.advance = bounds.Width;
-        glyph.bearing_y = bounds.Y;
+        glyph_x[codepoint] = row_x;
+        glyph_y[codepoint] = row_y;
+        glyph_pixel_width[codepoint] = glyph_width;
+        glyph_pixel_height[codepoint] = glyph_height;
+        glyph.width = (float)glyph_width / kTextGlyphRasterScale;
+        glyph.height = (float)glyph_height / kTextGlyphRasterScale;
+        glyph.advance = bounds.Width / kTextGlyphRasterScale;
+        glyph.bearing_y = bounds.Y / kTextGlyphRasterScale;
         row_x += glyph_width;
         if (glyph_height > row_height) row_height = glyph_height;
         if (row_y + row_height > atlas_height) atlas_height = row_y + row_height;
@@ -1047,27 +1491,26 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
     if (atlas->line_height < 1.0f) atlas->line_height = 1.0f;
     for (int codepoint = 32; codepoint < 127; ++codepoint) {
         TextGlyph& glyph = atlas->glyphs[codepoint];
-        glyph.v0 *= 2048.0f / (float)atlas->height;
-        glyph.v1 *= 2048.0f / (float)atlas->height;
+        glyph.u0 = (float)glyph_x[codepoint] / (float)atlas->width;
+        glyph.v0 = (float)glyph_y[codepoint] / (float)atlas->height;
+        glyph.u1 = (float)(glyph_x[codepoint] + glyph_pixel_width[codepoint]) / (float)atlas->width;
+        glyph.v1 = (float)(glyph_y[codepoint] + glyph_pixel_height[codepoint]) / (float)atlas->height;
     }
 
     Gdiplus::Bitmap bitmap(atlas->width, atlas->height, PixelFormat32bppARGB);
     Gdiplus::Graphics graphics(&bitmap);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     Gdiplus::SolidBrush brush(Gdiplus::Color(255, 255, 255, 255));
     row_x = padding;
     row_y = padding;
     row_height = 0;
     for (int codepoint = 32; codepoint < 127; ++codepoint) {
         const TextGlyph& glyph = atlas->glyphs[codepoint];
-        int glyph_width = (int)ceilf(glyph.width);
-        int glyph_height = (int)ceilf(glyph.height);
-        if (row_x + glyph_width > atlas->width) {
-            row_x = padding;
-            row_y += row_height;
-            row_height = 0;
-        }
+        int glyph_width = glyph_pixel_width[codepoint];
+        int glyph_height = glyph_pixel_height[codepoint];
+        row_x = glyph_x[codepoint];
+        row_y = glyph_y[codepoint];
         wchar_t glyph_text[2] = {(wchar_t)codepoint, L'\0'};
         graphics.DrawString(glyph_text, -1, &font,
                             Gdiplus::RectF((Gdiplus::REAL)row_x + padding,
@@ -1075,8 +1518,6 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
                                            (Gdiplus::REAL)glyph_width - padding * 2,
                                            (Gdiplus::REAL)glyph_height - padding * 2),
                             &format, &brush);
-        row_x += glyph_width;
-        if (glyph_height > row_height) row_height = glyph_height;
     }
 
     Gdiplus::Rect rect(0, 0, atlas->width, atlas->height);
@@ -1106,10 +1547,24 @@ bool CreateTextGlyphAtlas(const char* font_name, float size, TextGlyphAtlas* atl
     return atlas->texture_id != 0;
 }
 
+float ComputeAuthoredViewportScale(float viewport_width, float viewport_height)
+{
+    if (viewport_width <= 0.0f || viewport_height <= 0.0f) return 1.0f;
+    const float scale_x = viewport_width / 1920.0f;
+    const float scale_y = viewport_height / 1080.0f;
+    return scale_x < scale_y ? scale_x : scale_y;
+}
+
+float ComputeTextViewportScale(float viewport_width, float viewport_height)
+{
+    return ComputeAuthoredViewportScale(viewport_width, viewport_height);
+}
+
 float ComputeScrollTextTravel(const TextGlyphAtlas* atlas, const char* text,
                               int direction, float size_scale, float spacing,
                               float wrap_gap, float viewport_width,
-                              float viewport_height)
+                              float viewport_height, float start_x,
+                              float start_y, int loop_mode)
 {
     if (!atlas || !text || viewport_width <= 0.0f || viewport_height <= 0.0f) {
         return 1.0f + wrap_gap;
@@ -1119,24 +1574,45 @@ float ComputeScrollTextTravel(const TextGlyphAtlas* atlas, const char* text,
     if (spacing < 0.01f) spacing = 0.01f;
     if (wrap_gap < 0.0f) wrap_gap = 0.0f;
 
-    float travel = 0.0f;
+    float extent = 0.0f;
     if (direction <= 1) {
         for (const unsigned char* p = (const unsigned char*)text; *p && *p != '\n'; ++p) {
             const TextGlyph* glyph = FindTextGlyph(atlas, *p);
-            if (glyph) travel += glyph->advance * spacing * size_scale;
+            if (glyph) extent += glyph->advance * spacing * size_scale;
         }
-        const TextGlyph* space = FindTextGlyph(atlas, ' ');
-        if (space) travel += space->advance * spacing * size_scale * 3.0f;
-        travel = travel * 2.0f / viewport_width + wrap_gap;
+        extent = extent * 2.0f / viewport_width;
     } else {
         int line_count = 1;
         for (const char* p = text; *p; ++p) {
             if (*p == '\n') ++line_count;
         }
-        travel = (float)line_count * atlas->line_height * size_scale * 2.0f / viewport_height + wrap_gap;
+        extent = (float)line_count * atlas->line_height * size_scale * 2.0f / viewport_height;
+    }
+
+    float travel = extent + wrap_gap;
+    if (loop_mode != 0) {
+        const float half_extent = extent * 0.5f;
+        if (direction == 0) travel = start_x + half_extent + 1.0f + wrap_gap;
+        else if (direction == 1) travel = 1.0f - start_x + half_extent + wrap_gap;
+        else if (direction == 2) travel = start_y + half_extent + 1.0f + wrap_gap;
+        else travel = 1.0f - start_y + half_extent + wrap_gap;
     }
 
     return travel < 0.001f ? 0.001f : travel;
+}
+
+void BuildScrollTextRun(const char* text, char* output, size_t output_size)
+{
+    if (!output || output_size == 0) return;
+    output[0] = '\0';
+    if (!text) return;
+
+    size_t index = 0;
+    while (index + 1 < output_size && text[index]) {
+        output[index] = text[index];
+        ++index;
+    }
+    output[index] = '\0';
 }
 
 static bool GetPngEncoderClsid(CLSID* clsid)
@@ -1172,17 +1648,21 @@ bool SaveTextGlyphAtlas(const char* font_name, float size,
 
     Gdiplus::Bitmap measure_bitmap(1, 1, PixelFormat32bppARGB);
     Gdiplus::Graphics measure_graphics(&measure_bitmap);
-    Gdiplus::Font font(wfont, (Gdiplus::REAL)size, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font font(wfont, (Gdiplus::REAL)(size * kTextGlyphRasterScale), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::StringFormat format;
     format.SetAlignment(Gdiplus::StringAlignmentNear);
     format.SetLineAlignment(Gdiplus::StringAlignmentNear);
     format.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     format.SetTrimming(Gdiplus::StringTrimmingNone);
 
-    const int padding = 4;
-    const int atlas_width = 2048;
-    const int atlas_height = 2048;
+    const int padding = kTextGlyphPadding;
+    const int atlas_width = kTextGlyphAtlasWidth;
+    int atlas_height = padding;
     TextGlyph glyphs[128] = {};
+    int glyph_x[128] = {};
+    int glyph_y[128] = {};
+    int glyph_pixel_width[128] = {};
+    int glyph_pixel_height[128] = {};
     int row_x = padding, row_y = padding, row_height = 0;
     for (int codepoint = 32; codepoint < 127; ++codepoint) {
         wchar_t glyph_text[2] = {(wchar_t)codepoint, L'\0'};
@@ -1198,38 +1678,43 @@ bool SaveTextGlyphAtlas(const char* font_name, float size,
             row_y += row_height;
             row_height = 0;
         }
-        if (row_y + glyph_height > atlas_height) return false;
+        if (row_y + glyph_height > kTextGlyphAtlasMaxHeight) return false;
         TextGlyph& glyph = glyphs[codepoint];
         glyph.codepoint = codepoint;
-        glyph.u0 = (float)row_x / atlas_width;
-        glyph.v0 = (float)row_y / atlas_height;
-        glyph.u1 = (float)(row_x + glyph_width) / atlas_width;
-        glyph.v1 = (float)(row_y + glyph_height) / atlas_height;
-        glyph.width = (float)glyph_width;
-        glyph.height = (float)glyph_height;
-        glyph.advance = bounds.Width;
-        glyph.bearing_y = bounds.Y;
+        glyph_x[codepoint] = row_x;
+        glyph_y[codepoint] = row_y;
+        glyph_pixel_width[codepoint] = glyph_width;
+        glyph_pixel_height[codepoint] = glyph_height;
+        glyph.width = (float)glyph_width / kTextGlyphRasterScale;
+        glyph.height = (float)glyph_height / kTextGlyphRasterScale;
+        glyph.advance = bounds.Width / kTextGlyphRasterScale;
+        glyph.bearing_y = bounds.Y / kTextGlyphRasterScale;
         row_x += glyph_width;
         if (glyph_height > row_height) row_height = glyph_height;
+        if (row_y + row_height > atlas_height) atlas_height = row_y + row_height;
+    }
+    for (int codepoint = 32; codepoint < 127; ++codepoint) {
+        TextGlyph& glyph = glyphs[codepoint];
+        glyph.u0 = (float)glyph_x[codepoint] / (float)atlas_width;
+        glyph.v0 = (float)glyph_y[codepoint] / (float)atlas_height;
+        glyph.u1 = (float)(glyph_x[codepoint] + glyph_pixel_width[codepoint]) / (float)atlas_width;
+        glyph.v1 = (float)(glyph_y[codepoint] + glyph_pixel_height[codepoint]) / (float)atlas_height;
     }
 
     Gdiplus::Bitmap bitmap(atlas_width, atlas_height, PixelFormat32bppARGB);
     Gdiplus::Graphics graphics(&bitmap);
     graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
-    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     Gdiplus::SolidBrush brush(Gdiplus::Color(255, 255, 255, 255));
     row_x = padding;
     row_y = padding;
     row_height = 0;
     for (int codepoint = 32; codepoint < 127; ++codepoint) {
         const TextGlyph& glyph = glyphs[codepoint];
-        int glyph_width = (int)ceilf(glyph.width);
-        int glyph_height = (int)ceilf(glyph.height);
-        if (row_x + glyph_width > atlas_width) {
-            row_x = padding;
-            row_y += row_height;
-            row_height = 0;
-        }
+        int glyph_width = glyph_pixel_width[codepoint];
+        int glyph_height = glyph_pixel_height[codepoint];
+        row_x = glyph_x[codepoint];
+        row_y = glyph_y[codepoint];
         wchar_t glyph_text[2] = {(wchar_t)codepoint, L'\0'};
         graphics.DrawString(glyph_text, -1, &font,
             Gdiplus::RectF((Gdiplus::REAL)row_x + padding,
@@ -1237,8 +1722,6 @@ bool SaveTextGlyphAtlas(const char* font_name, float size,
                            (Gdiplus::REAL)glyph_width - padding * 2,
                            (Gdiplus::REAL)glyph_height - padding * 2),
             &format, &brush);
-        row_x += glyph_width;
-        if (glyph_height > row_height) row_height = glyph_height;
     }
 
     CLSID png_clsid;
@@ -1313,8 +1796,58 @@ const TextGlyph* FindTextGlyph(const TextGlyphAtlas* atlas, unsigned int codepoi
 // Cue file parsers
 // ------------------------------------------------------------------
 
+void InitializeAssetFxConfig(AssetFxConfig* config)
+{
+    if (!config) return;
+    memset(config, 0, sizeof(*config));
+    RevealEffect& reveal = config->reveal;
+    reveal.progress = 1.0f;
+    reveal.origin[0] = reveal.origin[1] = 0.5f;
+    reveal.softness = 0.02f;
+    reveal.scale = 8.0f;
+    reveal.density = 64.0f;
+    reveal.frequency = 8.0f;
+    reveal.pixel_size = 8.0f;
+    reveal.edge_color[0] = 1.0f;
+    reveal.edge_color[1] = 0.35f;
+    reveal.edge_color[2] = 0.05f;
+    reveal.edge_color[3] = 1.0f;
+    reveal.edge_intensity = 1.0f;
+    reveal.target_color[0] = reveal.target_color[1] = reveal.target_color[2] = 1.0f;
+    reveal.color_tolerance = 0.25f;
+    reveal.curve_progress = -1;
+}
+
 static void TrimLeft(char*& p) {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+}
+
+static void ParseTextColorAnimationPipe(const char* line, TextColorAnimation* animation) {
+    if (!line || !animation) return;
+    InitializeTextColorAnimation(animation);
+    const char* tag = strstr(line, "|textcolor:");
+    if (!tag) return;
+    sscanf_s(tag + 11, "%d,%f,%f,%f,%d,%d,%d,%f,%f,%f,%f",
+             &animation->enabled, &animation->color_b.r, &animation->color_b.g,
+             &animation->color_b.b, &animation->waveform, &animation->time_direction,
+             &animation->spatial_direction, &animation->speed, &animation->spatial_cycles,
+             &animation->phase, &animation->amount);
+    const char* gradient = strstr(line, "|textgradient:");
+    if (!gradient) { animation->stop_count = 0; return; }
+    const char* cursor = gradient + 14;
+    int count = 0;
+    if (sscanf_s(cursor, "%d,%d", &animation->playback_mode, &count) != 2) return;
+    if (count < 2) count = 2;
+    if (count > kMaxTextColorStops) count = kMaxTextColorStops;
+    animation->stop_count = count;
+    cursor = strchr(cursor, ';');
+    for (int i = 0; cursor && i < count; ++i) {
+        ++cursor;
+        sscanf_s(cursor, "%f,%f,%f,%f", &animation->stop_positions[i],
+                 &animation->stop_colors[i].r, &animation->stop_colors[i].g,
+                 &animation->stop_colors[i].b);
+        cursor = strchr(cursor, ';');
+    }
 }
 
 bool LoadImageCue(const char* cues_path, ImageCue* cue)
@@ -1326,6 +1859,7 @@ bool LoadImageCue(const char* cues_path, ImageCue* cue)
     char line[1024];
     bool in_section = false;
     bool found      = false;
+    InitializeAssetFxConfig(&cue->asset_fx);
 
     while (fgets(line, sizeof(line), f)) {
         char* s = line; TrimLeft(s);
@@ -1372,6 +1906,40 @@ bool LoadImageCue(const char* cues_path, ImageCue* cue)
                 cue->curve_x = cue->curve_y = cue->curve_scale = cue->curve_rotation = cue->curve_opacity = -1;
             }
             cue->blend_mode = (scanned >= 17) ? blend_mode : 0;
+            char* reveal = strstr(pipe2 + 1, "|reveal:");
+            if (reveal) {
+                int enabled = 0, invert = 0;
+                sscanf_s(reveal + 8, "%d,%d,%f,%d,%f,%f,%f,%f,%d,%f,%d,%63[^|\r\n]",
+                    &enabled, &cue->asset_fx.reveal.type, &cue->asset_fx.reveal.progress, &invert,
+                    &cue->asset_fx.reveal.angle, &cue->asset_fx.reveal.softness, &cue->asset_fx.reveal.scale,
+                    &cue->asset_fx.reveal.density, &cue->asset_fx.reveal.seed, &cue->asset_fx.reveal.pixel_size,
+                    &cue->asset_fx.reveal.curve_progress, cue->asset_fx.reveal.mask_asset_key,
+                    (unsigned)_countof(cue->asset_fx.reveal.mask_asset_key));
+                cue->asset_fx.reveal.enabled = enabled != 0;
+                cue->asset_fx.reveal.invert = invert != 0;
+                if (strcmp(cue->asset_fx.reveal.mask_asset_key, "-") == 0) cue->asset_fx.reveal.mask_asset_key[0] = '\0';
+                if (cue->asset_fx.reveal.mask_asset_key[0]) {
+                    strncpy_s(cue->asset_fx.reveal.mask_asset_path, cue->asset_path, _TRUNCATE);
+                    char* slash = strrchr(cue->asset_fx.reveal.mask_asset_path, '/');
+                    char* backslash = strrchr(cue->asset_fx.reveal.mask_asset_path, '\\');
+                    if (backslash && (!slash || backslash > slash)) slash = backslash;
+                    if (slash) strcpy_s(slash + 1, sizeof(cue->asset_fx.reveal.mask_asset_path) - (size_t)(slash + 1 - cue->asset_fx.reveal.mask_asset_path), cue->asset_fx.reveal.mask_asset_key);
+                    else strncpy_s(cue->asset_fx.reveal.mask_asset_path, cue->asset_fx.reveal.mask_asset_key, _TRUNCATE);
+                }
+            }
+            char* asset_fx2 = strstr(pipe2 + 1, "|assetfx2:");
+            if (asset_fx2) {
+                int edge_glow = 0;
+                sscanf_s(asset_fx2 + 10, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%d,%f,%f,%f,%f,%d,%d,%d,%d,%d",
+                    &cue->asset_fx.reveal.origin[0], &cue->asset_fx.reveal.origin[1], &cue->asset_fx.reveal.frequency,
+                    &cue->asset_fx.reveal.edge_width, &cue->asset_fx.reveal.edge_color[0], &cue->asset_fx.reveal.edge_color[1],
+                    &cue->asset_fx.reveal.edge_color[2], &cue->asset_fx.reveal.edge_color[3], &cue->asset_fx.reveal.edge_intensity,
+                    &edge_glow, &cue->asset_fx.reveal.target_color[0], &cue->asset_fx.reveal.target_color[1],
+                    &cue->asset_fx.reveal.target_color[2], &cue->asset_fx.reveal.color_tolerance,
+                    &cue->asset_fx.reveal.direction, &cue->asset_fx.reveal.coordinate_space, &cue->asset_fx.reveal.rgb_channel,
+                    &cue->asset_fx.reveal.procedural_id, &cue->asset_fx.reveal.custom_glsl_id);
+                cue->asset_fx.reveal.edge_glow = edge_glow != 0;
+            }
             found = true;
             break;
         }
@@ -1444,6 +2012,7 @@ bool LoadAnimatedSpriteCue(const char* cues_path, AnimatedSpriteCue* cue)
 bool LoadTextCue(const char* cues_path, TextCue* cue)
 {
     FILE* f = nullptr;
+    InitializeTextColorAnimation(&cue->color_animation);
     fopen_s(&f, cues_path, "r");
     if (!f) return false;
 
@@ -1600,6 +2169,7 @@ bool LoadTextCue(const char* cues_path, TextCue* cue)
                     cue->baked_asset_path[0] = '\0';
                 }
             }
+            ParseTextColorAnimationPipe(pipe2 + 1, &cue->color_animation);
             found = true;
             break;
         }
